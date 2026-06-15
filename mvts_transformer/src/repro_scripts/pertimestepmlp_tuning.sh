@@ -65,10 +65,10 @@ for CONV_TYPE in per_timestep
 do
     for POOL in seqpool_multihead
     do
-        for WHERE_ABSPOS in start_concat
+        for WHERE_ABSPOS in before_pool_concat
         do
-            OUTPUT_DIR="./output/TIMESTEP_20260602"
-            OUTPUT_FILE="TIMESTEP_20260602_NOMIXUP_${DATA}_${CONV_TYPE}_POOL=${POOL}_ABSPOS=${WHERE_ABSPOS}"
+            OUTPUT_DIR="./output/TIMESTEP_202606713_NOMIXUP_OLDSCALE"
+            OUTPUT_FILE="TIMESTEP_202606713_NOMIXUP_OLDSCALE_${DATA}_${CONV_TYPE}_POOL=${POOL}_ABSPOS=${WHERE_ABSPOS}"
 
             for LR in 1e-4 1e-3 1e-2
             do
@@ -89,7 +89,7 @@ do
                             --model local_cnn --conv_type $CONV_TYPE \
                             --patch_length $PATCH --stride $STRIDE --smooth_attention \
                             --pos_encoding learnable_sin_init --where_to_add_abspos $WHERE_ABSPOS \
-                            --pool $POOL \
+                            --pool $POOL --old_scale \
                             --plot_loss --plot_accuracy
                     done
                 done

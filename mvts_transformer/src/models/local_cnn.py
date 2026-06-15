@@ -46,7 +46,7 @@ def model_factory(config, data):
                             patch_size=config['patch_length'], stride=config['stride'],
                             conv_type=config['conv_type'], pool=config['pool'],
                             pos_encoding=config['pos_encoding'], where_to_add_abspos=config['where_to_add_abspos'],
-                            num_heads=config['num_heads'])
+                            num_heads=config['num_heads'], old_scale=config['old_scale'])
         # elif config['model'] == 'local_cnn2':
         #     return LocalCNN2(in_channels=feat_dim, max_len=max_seq_len, num_classes=num_labels, embed_dim=config['d_model'],
         #                     patch_size=config['patch_length'], stride=config['stride'],
@@ -65,7 +65,7 @@ class LocalCNN(nn.Module):
     def __init__(self, in_channels, max_len=144, num_classes=1, embed_dim=256, 
                  patch_size=1, stride=1, conv_type="per_timestep", pool="seqpool_multihead",
                  pos_encoding="learnable_sin_init", where_to_add_abspos="before_pooling_concat",
-                 num_heads=16):
+                 num_heads=16, old_scale=False):
         """
         conv_type can be hierarchical or local
 
@@ -86,6 +86,7 @@ class LocalCNN(nn.Module):
         self.pos_encoding = pos_encoding
         self.where_to_add_abspos = where_to_add_abspos
         self.num_heads = num_heads
+        self.old_scale = old_scale
 
         # Embedding layer
         if self.where_to_add_abspos == "start_concat":
@@ -174,7 +175,10 @@ class LocalCNN(nn.Module):
         x = rearrange(x, "b t_orig v -> b v t_orig")
         x = x.unfold(dimension=-1, size=self.patch_size, step=self.stride) # [B, V, T (num_patches), P (patch_size)]
         x = rearrange(x, "b v t p -> b t (v p)")  # [B, T, V*P]
-        x = self.embed_layer(x) * math.sqrt(self.content_embed_dim) # [B, T, D]
+        if self.old_scale:
+            x = self.embed_layer(x)
+        else:
+            x = self.embed_layer(x) * math.sqrt(self.content_embed_dim) # [B, T, D]
 
         # Add ABSOLUTE pos embedding (if adding at start)
         # At this point, X should be [B, T, D], and pos_embed should be [T, D]. (T = number of patches along time dimension)

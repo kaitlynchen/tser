@@ -324,6 +324,21 @@ def main(config):
     rmse_test = np.sqrt(mean_squared_error(Y_test, predictions_test))
     print("RMSE", rmse_test)
 
+    # Export results to the shared records Excel sheet
+    try:
+        result_metrics = {"rmse": float(rmse_test)}
+        utils.register_record(
+            config["records_file"],
+            config["initial_timestamp"],
+            config["experiment_name"],
+            result_metrics,
+            final_metrics=None,
+            test_metrics=result_metrics,
+            comment=" ".join(sys.argv),
+        )
+    except Exception as e:
+        logger.error("Failed to write experiment record to Excel: %s", e)
+
     # Plot true vs predicted
     visualization_utils.plot_single_scatter_file(predictions_test, Y_test, "predicted", "true", config['plot_dir'],
                                                  title_description=f"{config['model']} flattened",
