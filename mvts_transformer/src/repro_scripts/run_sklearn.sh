@@ -36,8 +36,8 @@ source ~/.bashrc
 conda activate tser
 
 
-OUTPUT_DIR="./output/SIMPLE_FLAT_MLP"
-OUTPUT_FILE="${DATA}_SIMPLE_FLAT_MLP"
+OUTPUT_DIR="./output/SIMPLE_FLAT_MLP2"
+OUTPUT_FILE="${DATA}_SIMPLE_FLAT_MLP2"
 
 # for MODEL in lasso ridge xgboost random_forest
 for MODEL in mlp

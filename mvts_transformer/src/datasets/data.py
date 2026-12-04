@@ -52,7 +52,7 @@ class Normalizer(object):
 
         elif self.norm_type == "standardization_per_timestep":
             # Standardize according to the mean/std of EACH VARIABLE AT EACH TIMESTEP
-            pass
+            raise NotImplementedError("standardization_per_timestep not implemented yet")
 
         elif self.norm_type == "minmax":
             if self.max_val is None:

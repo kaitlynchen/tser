@@ -324,6 +324,22 @@ def validate(
     return aggr_metrics, best_metrics, best_value
 
 
+def pool_regularizer(attn, reg_type="l2smooth"):
+    """Regularizer on pooling attention `attn` of shape [B, H, T] (rows sum to 1); see --pool_reg_type."""
+    if reg_type == "l2smooth":
+        return (attn[:, :, 1:] - attn[:, :, :-1]).square().sum(dim=2).mean()
+    if reg_type == "l1smooth":
+        return (attn[:, :, 1:] - attn[:, :, :-1]).abs().sum(dim=2).mean()
+    if reg_type == "entropy":
+        return -(attn * torch.log(attn + 1e-8)).sum(dim=2).mean()
+    if reg_type == "variance":
+        T = attn.shape[2]
+        t = torch.arange(T, device=attn.device, dtype=attn.dtype)
+        mu = (attn * t).sum(dim=2, keepdim=True)
+        return (attn * (t - mu).square()).sum(dim=2).mean() / max(T - 1, 1) ** 2
+    raise ValueError("invalid pool_reg_type")
+
+
 def check_progress(epoch):
     if epoch in [100, 140, 160, 220, 280, 340]:
         return True
@@ -557,7 +573,7 @@ class SupervisedRunner(BaseRunner):
 
         epoch_loss = 0  # total loss of epoch
         total_samples = 0  # total samples in epoch
-        supervised_loss, supervised_smoothing_loss, pool_smoothing_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, input_grad_loss = 0, 0, 0, 0, 0, 0, 0, 0, 0
+        supervised_loss, supervised_smoothing_loss, pool_smoothing_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, curvature_loss, temporal_grad_smooth_loss = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         all_predictions, all_targets = [], []
         
         self.oversmoothing_tracker.reset()
@@ -658,7 +674,7 @@ class SupervisedRunner(BaseRunner):
                 # Pooling smoothness loss
                 pool_smoothness_loss = torch.tensor(0)
                 if attn_weights_pool is not None:  # attn_weights_pool has shape [B, H, T]
-                    pool_smoothness_loss = ((attn_weights_pool[:, :, 1:] - attn_weights_pool[:, :, :-1]).square()).sum(dim=2).mean()
+                    pool_smoothness_loss = pool_regularizer(attn_weights_pool, config.get('pool_reg_type', 'l2smooth'))
                 total_loss += config['reg_lambda_pool'] * pool_smoothness_loss
 
             else:
@@ -703,59 +719,23 @@ class SupervisedRunner(BaseRunner):
                 jacobian_loss += config["lambda_jacobian"] * jacobian_loss_batch.item() * batch_size
                 total_loss += config["lambda_jacobian"] * jacobian_loss_batch
 
-            # Input gradient regularization (penalize gradient of prediction w.r.t. inputs)
-            # TODO May be the same thing as jacobian loss
-            if config["lambda_input_grad"] > 0:
-                # Create mixup-interpolated points between random pairs of samples in batch
-                batch_idx = torch.arange(batch_size, device=self.device)
-                # Randomly permute batch to create pairs
-                perm_idx = torch.randperm(batch_size, device=self.device)
-                X_pair = X[perm_idx]
-                
-                # Random mixing coefficients (alpha in [-0.5, 1.5])
-                alpha =  2* torch.rand(batch_size, 1, 1, device=self.device) - 0.5
-                X_mixed = alpha * X + (1 - alpha) * X_pair
-                X_mixed.requires_grad_(True)
-                
-                # Forward pass on mixed inputs
-                if require_padding:
-                    if need_attn_weights or should_track_batch:
-                        result = self.model(X_mixed, padding_masks, plot_dir=None, return_embeddings=False)
-                        if should_track_batch:
-                            pred_mixed = result[0]
-                        else:
-                            pred_mixed = result[0] if isinstance(result, tuple) else result
-                    else:
-                        pred_mixed = self.model(X_mixed, padding_masks)
-                else:
-                    if need_attn_weights or should_track_batch:
-                        result = self.model(X_mixed, plot_dir=None, return_embeddings=False)
-                        if should_track_batch:
-                            pred_mixed = result[0]
-                        else:
-                            pred_mixed = result[0] if isinstance(result, tuple) else result
-                    else:
-                        pred_mixed = self.model(X_mixed, plot_dir=None)
-                
-                # Compute mean prediction (scalar) for gradient computation
-                pred_mixed_mean = pred_mixed.mean()
-                
-                # Compute gradient of prediction w.r.t. input
-                grad_input = torch.autograd.grad(
-                    outputs=pred_mixed_mean,
-                    inputs=X_mixed,
-                    create_graph=True,
-                    retain_graph=True,
-                    only_inputs=True
-                )[0]
-                
-                # Regularization: penalize L2 norm of gradients
-                # Reduce over time and feature dimensions, average over batch
-                input_grad_norm = torch.norm(grad_input.view(batch_size, -1), p=2, dim=1).mean()
-                input_grad_loss_batch = input_grad_norm
-                
-                input_grad_loss += config["lambda_input_grad"] * input_grad_loss_batch.item() * batch_size
-                total_loss += config["lambda_input_grad"] * input_grad_loss_batch
+            # Curvature loss: penalizes excess nonlinearity (how much the model deviates from a linear
+            # interpolant between two training points), see models/ts_climax.py:curvature_loss.
+            if config["lambda_curvature"] > 0:
+                idx2 = utils.get_batch_kde_mixup_idx(config, X, targets, self.device)
+                X2 = X[idx2]
+                lambd = float(np.random.beta(config["mix_alpha"], config["mix_alpha"]))
+                curvature_loss_batch = self.model.curvature_loss(X, X2, lambd)
+                curvature_loss += config["lambda_curvature"] * curvature_loss_batch.item() * batch_size
+                total_loss += config["lambda_curvature"] * curvature_loss_batch
+
+            # Temporal gradient-smoothness loss: penalizes dy/dx_t changing abruptly between adjacent
+            # timesteps, computed directly on the training batch (no mixup/interpolation needed), see
+            # models/ts_climax.py:temporal_grad_smooth_loss.
+            if config["lambda_temporal_grad_smooth"] > 0:
+                temporal_grad_smooth_loss_batch = self.model.temporal_grad_smooth_loss(X)
+                temporal_grad_smooth_loss += config["lambda_temporal_grad_smooth"] * temporal_grad_smooth_loss_batch.item() * batch_size
+                total_loss += config["lambda_temporal_grad_smooth"] * temporal_grad_smooth_loss_batch
 
             # Zero gradients, perform a backward pass, and update the weights.
             self.optimizer.zero_grad()
@@ -775,6 +755,7 @@ class SupervisedRunner(BaseRunner):
                 epoch_loss += batch_loss.item()  # add total loss of batch
                 
                 if should_track_batch and embeddings_layers is not None and attn_weights_layers is not None:
+                    print("COMPUTE OVERSMOOTHING METRICS")
                     oversmoothing_metrics = self.oversmoothing_tracker.compute_metrics(
                         embeddings_layers, attn_weights_layers, max_examples=16
                     )
@@ -788,15 +769,16 @@ class SupervisedRunner(BaseRunner):
         erpe_linear_loss = erpe_linear_loss / total_samples
         focus_loss = focus_loss / total_samples
         jacobian_loss = jacobian_loss / total_samples
-        input_grad_loss = input_grad_loss / total_samples
+        curvature_loss = curvature_loss / total_samples
+        temporal_grad_smooth_loss = temporal_grad_smooth_loss / total_samples
 
         self.epoch_metrics["epoch"] = epoch_num
         self.epoch_metrics["loss"] = epoch_loss
-        
+
         oversmoothing_summary = self.oversmoothing_tracker.get_epoch_summary() if track_oversmoothing else None
 
         if keep_predictions:
-            return self.epoch_metrics, torch.cat(all_predictions, dim=0), torch.cat(all_targets, dim=0), supervised_loss, supervised_smoothing_loss, pool_smoothing_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, input_grad_loss, oversmoothing_summary
+            return self.epoch_metrics, torch.cat(all_predictions, dim=0), torch.cat(all_targets, dim=0), supervised_loss, supervised_smoothing_loss, pool_smoothing_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, curvature_loss, temporal_grad_smooth_loss, oversmoothing_summary
 
         return self.epoch_metrics
 
@@ -822,7 +804,7 @@ class SupervisedRunner(BaseRunner):
             # regression: (batch_size, num_labels); classification: (batch_size, num_classes) of logits
 
             # Plot dir if needed
-            if i == 0 and epoch_num % 20 == 0 and config is not None:
+            if i == 0 and epoch_num % 200 == 0 and config is not None:
                 plot_dir = os.path.join(config['plot_dir'], f'val_epoch{epoch_num}')
                 os.makedirs(plot_dir, exist_ok=True)
             else:

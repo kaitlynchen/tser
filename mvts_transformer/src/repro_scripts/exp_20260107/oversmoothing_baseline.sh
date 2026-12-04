@@ -59,40 +59,58 @@ elif [ "$DATA" = "LiveFuelMoistureContent" ]; then
     PATCH=8
     STRIDE=4
     SPLIT="--val_sequential_split"
+elif [ "$DATA" = "BeijingPM10Quality" ]; then
+    SPLIT="--val_temporal_split"
+elif [ "$DATA" = "BeijingPM25Quality" ]; then
+    SPLIT="--val_temporal_split"
 fi
 
-OUTPUT_DIR="./output/oversmoothing_baseline14_reproladaa"
-OUTPUT_FILE="${DATA}_OVERSMOOTHING_BASELINE14_REPROLADAA_LOCALMASK2"
+OUTPUT_DIR="./output/oversmoothingbaseline_20260630_learnablescale_prenorm_TEMPORAL04"
+OUTPUT_FILE="${DATA}_oversmoothingbaseline_20260630_learnablescale_prenorm_TEMPORAL04"
 
-for LR in 1e-3
+for LR in 1e-4 1e-3 1e-2
 do
-    for CONVIT_SLOPE in 0.25
+    for CONVIT_SLOPE in 1
     do
         for NOISE in 0
         do
-            for LAM in 0 1e-3 1e-2
+            for HEADS in 16
             do
-                for HEADS in 16
+                for SMOOTH in 0 1e-2
                 do
-                    for SEED in 0
+                    for L1 in 0
                     do
-                        PARAM_STR="LR=${LR}_HEADS=${HEADS}_LAM=${LAM}"
+                        for LAMBDA_INPUT_GRAD in 0 1e-4 
+                        do
+                            for SIGMA_INIT in 3
+                            do
+                                for TOPK in -1
+                                do
+                                    for SEED in 0
+                                    do
+                                        PARAM_STR="LR=${LR}_SLOPE=${CONVIT_SLOPE}_LAM=${LAM}_HEADS=${HEADS}_INPUTGRAD=${LAMBDA_INPUT_GRAD}"
 
-                        # Baseline, convalibi init relpos, before softmax
-                        python main.py --output_dir "$OUTPUT_DIR" \
-                            --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
-                            --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
-                            --data_dir $DATA_DIR --data_class tsra \
-                            --pattern TRAIN --val_ratio 0.2 $SPLIT \
-                            --epochs 2000 --patience $PATIENCE \
-                            --lr $LR --batch_size $BS --input_noise_std $NOISE \
-                            --num_layers 3 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
-                            --optimizer RAdam --task regression \
-                            --plot_loss --plot_accuracy \
-                            --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
-                            --pos_encoding learnable_sin_init --where_to_add_abspos start_concat \
-                            --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos after_gating --convit_slope $CONVIT_SLOPE --alibi_min_slope 0.1 --alibi_max_slope 100  \
-                            --pool seqpool_cls --attention_type dot --learnable_scale --reg_lambda $LAM --reg_lambda_pool $LAM
+                                        # Baseline, convalibi init relpos, before softmax
+                                        python main.py --output_dir "$OUTPUT_DIR" \
+                                            --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+                                            --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+                                            --data_dir $DATA_DIR --data_class tsra \
+                                            --pattern TRAIN --val_ratio  $SPLIT \
+                                            --epochs 2000 --patience $PATIENCE \
+                                            --lr $LR --batch_size $BS --input_noise_std $NOISE \
+                                            --num_layers 3 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+                                            --optimizer RAdam --task regression \
+                                            --plot_loss --plot_accuracy \
+                                            --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
+                                            --pos_encoding learnable_sin_init --where_to_add_abspos start_concat \
+                                            --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos after_gating \
+                                            --convit_slope $CONVIT_SLOPE \
+                                            --pool seqpool_multihead --attention_type dot --learnable_scale --pre_norm \
+                                            --reg_lambda $SMOOTH --reg_lambda_pool $SMOOTH --l1_reg $L1 --lambda_jacobian $LAMBDA_INPUT_GRAD --num_workers 4
+                                    done
+                                done
+                            done
+                        done
                     done
                 done
             done
@@ -101,6 +119,50 @@ do
 done
 
 python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
+
+
+
+
+# OUTPUT_DIR="./output/oversmoothing_baseline14_reproladaa"
+# OUTPUT_FILE="${DATA}_OVERSMOOTHING_BASELINE14_REPROLADAA_LOCALMASK2"
+
+# for LR in 1e-3
+# do
+#     for CONVIT_SLOPE in 0.25
+#     do
+#         for NOISE in 0
+#         do
+#             for LAM in 0 1e-3 1e-2
+#             do
+#                 for HEADS in 16
+#                 do
+#                     for SEED in 0
+#                     do
+#                         PARAM_STR="LR=${LR}_HEADS=${HEADS}_LAM=${LAM}"
+
+#                         # Baseline, convalibi init relpos, before softmax
+#                         python main.py --output_dir "$OUTPUT_DIR" \
+#                             --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+#                             --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+#                             --data_dir $DATA_DIR --data_class tsra \
+#                             --pattern TRAIN --val_ratio 0.2 $SPLIT \
+#                             --epochs 2000 --patience $PATIENCE \
+#                             --lr $LR --batch_size $BS --input_noise_std $NOISE \
+#                             --num_layers 3 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+#                             --optimizer RAdam --task regression \
+#                             --plot_loss --plot_accuracy \
+#                             --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
+#                             --pos_encoding learnable_sin_init --where_to_add_abspos start_concat \
+#                             --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos after_gating --convit_slope $CONVIT_SLOPE --alibi_min_slope 0.1 --alibi_max_slope 100  \
+#                             --pool seqpool_cls --attention_type dot --learnable_scale --reg_lambda $LAM --reg_lambda_pool $LAM
+#                     done
+#                 done
+#             done
+#         done
+#     done
+# done
+
+# python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
 
 
 

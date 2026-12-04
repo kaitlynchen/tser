@@ -3,6 +3,7 @@
 # ============================= USAGE ==============================
 # Runs best hyperparameters for LADAA.
 
+# sbatch repro_scripts/ladaa_tuning.sh BeijingPM25Quality
 # ./repro_scripts/ladaa_final.sh <DATASET>
 # (replace <DATASET> with one of: AppliancesEnergy BeijingPM10Quality BeijingPM25Quality BenzeneConcentration IEEEPPG LiveFuelMoistureContent)
 # Don't forget to change DATA_DIR and "ACTIVATE ENVIRONMENT" commands.
@@ -25,7 +26,7 @@
 # Request a total of 80GB RAM
 #SBATCH --mem=20GB
 # Request a walltime limit of 72 hours
-#SBATCH -t 72:00:00
+#SBATCH -t 24:00:00
 
 # ============================ DATASET ============================
 DATA=$1
@@ -67,9 +68,9 @@ if [ "$DATA" = "AppliancesEnergy" ]; then
     SMOOTH=1e-3
 elif [ "$DATA" = "BeijingPM10Quality" ]; then
     LR=1e-3
-    L1=1e-2
+    L1=0
     CONVIT_SLOPE=0.25
-    SMOOTH=1e-2
+    SMOOTH=1e-3
 elif [ "$DATA" = "BeijingPM25Quality" ]; then
     LR=1e-3
     L1=0
@@ -93,9 +94,14 @@ elif [ "$DATA" = "LiveFuelMoistureContent" ]; then
 fi
 
 
+# ORIGINAL: --qkv_identity_init --old_scale --skip_out_proj
+# OUTPROJ: --qkv_identity_init --old_scale
+# OUTPROJ + NEWSCALE: --qkv_identity_init 
+# OUTPROJ + OLDSCALE + NO QKV: --old_scale 
+
 # OUTPUT FILE
-OUTPUT_DIR="./output/LADAAREPRO_20260220_NOMIXUP"
-OUTPUT_FILE="${DATA}_LADAA_FINAL"
+OUTPUT_DIR="./output/LADAAREPRO_20260608_NOMIXUP_ABLATION"
+OUTPUT_FILE="${DATA}_LADAA_FINAL_NOMIXUP_OUTPROJ_NEWSCALE_1LAYERS_LOCALMASK0"
 
 for SEED in 0 1 2
 do
@@ -108,12 +114,36 @@ do
         --pattern TRAIN --val_pattern TEST \
         --epochs 2000 --patience $PATIENCE \
         --lr $LR --batch_size $BS \
-        --num_layers 3 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+        --num_layers 1 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
         --optimizer RAdam --task regression \
         --plot_loss --plot_accuracy \
         --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
         --pos_encoding learnable_sin_init --where_to_add_abspos before_pool_concat \
         --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE \
-        --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1
+        --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --qkv_identity_init
 done
+
+# OUTPUT_DIR="./output/LADAAREPRO_20260608_NEWCODE_REVERTALIBI_NEWPRENORM_SKIPOUTPROJ_025"
+# OUTPUT_FILE="${DATA}_LADAA_FINAL_MIXUP"
+
+# for SEED in 0 1 2
+# do
+#     # BASIC
+#     PARAM_STR="LR=${LR}_LSMOOTH=${SMOOTH}_L1=${L1}_SLOPE=${CONVIT_SLOPE}_HEADS=${HEADS}_SEED=${SEED}"
+#     python main.py --output_dir "$OUTPUT_DIR" \
+#         --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+#         --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+#         --data_dir $DATA_DIR --data_class tsra \
+#         --pattern TRAIN --val_pattern TEST \
+#         --epochs 2000 --patience $PATIENCE \
+#         --lr $LR --batch_size $BS \
+#         --num_layers 3 --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+#         --optimizer RAdam --task regression \
+#         --plot_loss --plot_accuracy \
+#         --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
+#         --pos_encoding learnable_sin_init --where_to_add_abspos before_pool_concat \
+#         --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE \
+#         --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --qkv_identity_init --old_scale --skip_out_proj --mixtype kde
+# done
+
 

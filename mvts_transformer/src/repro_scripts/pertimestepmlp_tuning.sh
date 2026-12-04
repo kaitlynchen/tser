@@ -65,37 +65,43 @@ for CONV_TYPE in per_timestep
 do
     for POOL in seqpool_multihead
     do
-        for WHERE_ABSPOS in start_concat
+        for WHERE_ABSPOS in before_pool_concat start_concat
         do
-            OUTPUT_DIR="./output/TIMESTEP_20260602"
-            OUTPUT_FILE="TIMESTEP_20260602_NOMIXUP_${DATA}_${CONV_TYPE}_POOL=${POOL}_ABSPOS=${WHERE_ABSPOS}"
-
-            for LR in 1e-4 1e-3 1e-2
+            for NUM_LAYERS in 3
             do
-                for NOISE in 0
+                OUTPUT_DIR="./output/TIMESTEP_20260816_NOMIXUP_NEWSCALE"
+                OUTPUT_FILE="TIMESTEP_20260816_NOMIXUP_NEWSCALE_${DATA}_${CONV_TYPE}_POOL=${POOL}_ABSPOS=${WHERE_ABSPOS}_LAYERS=${NUM_LAYERS}"
+
+                for LR in 1e-4 1e-3 1e-2
                 do
-                    for SEED in 0
+                    for L1 in 0
                     do
-                        PARAM_STR="LR=${LR}_SEED=${SEED}"
-                        python main.py --output_dir "$OUTPUT_DIR" \
-                            --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
-                            --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
-                            --data_dir $DATA_DIR --data_class tsra \
-                            --pattern TRAIN --val_ratio 0.2 $SPLIT \
-                            --epochs 2000 --patience 200 \
-                            --lr $LR --batch_size $BS --input_noise_std $NOISE \
-                            --num_heads 16 --d_model 256 \
-                            --optimizer RAdam --task regression --normalize_label \
-                            --model local_cnn --conv_type $CONV_TYPE \
-                            --patch_length $PATCH --stride $STRIDE --smooth_attention \
-                            --pos_encoding learnable_sin_init --where_to_add_abspos $WHERE_ABSPOS \
-                            --pool $POOL \
-                            --plot_loss --plot_accuracy
+                        for NOISE in 0
+                        do
+                            for SEED in 0
+                            do
+                                PARAM_STR="LR=${LR}_SEED=${SEED}"
+                                python main.py --output_dir "$OUTPUT_DIR" \
+                                    --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+                                    --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+                                    --data_dir $DATA_DIR --data_class tsra \
+                                    --pattern TRAIN --val_ratio 0.2 $SPLIT \
+                                    --epochs 2000 --patience 200 \
+                                    --lr $LR --batch_size $BS --input_noise_std $NOISE \
+                                    --num_heads 16 --d_model 256 --num_layers $NUM_LAYERS \
+                                    --optimizer RAdam --task regression --normalize_label \
+                                    --model local_cnn --conv_type $CONV_TYPE \
+                                    --patch_length $PATCH --stride $STRIDE --smooth_attention \
+                                    --pos_encoding learnable_sin_init --where_to_add_abspos $WHERE_ABSPOS \
+                                    --pool $POOL \
+                                    --plot_loss --plot_accuracy
+                            done
+                        done
                     done
                 done
-            done
-            python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
+                python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
 
+            done
         done
     done
 done

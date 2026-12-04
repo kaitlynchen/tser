@@ -65,6 +65,12 @@ class Options(object):
                                  help="Proportion of the dataset to be used as a validation set")
         self.parser.add_argument('--val_temporal_split', action='store_true', help="If set, split train/val set temporally.")
         self.parser.add_argument('--val_sequential_split', action='store_true', help="If set, split train/val set sequentially.")
+        self.parser.add_argument('--cv_num_folds', type=int, default=0,
+                                 help="If > 1, use K-fold train/val splits (overrides --val_ratio's split): hold out fold "
+                                      "--cv_fold as val and train on the rest. Folds are contiguous blocks with "
+                                      "--val_temporal_split / --val_sequential_split, else shuffled. Used by "
+                                      "split_ensemble.py to train one ensemble member per fold.")
+        self.parser.add_argument('--cv_fold', type=int, default=0, help="Which fold to hold out as val (with --cv_num_folds).")
         self.parser.add_argument('--pattern', type=str,
                                  help='Regex pattern used to select files contained in `data_dir`. If None, all data will be used.')
         self.parser.add_argument('--val_pattern', type=str, default=None,
@@ -165,6 +171,28 @@ class Options(object):
                                  help='If set, plots a scatterplot of predicted and expected values of regression')
         self.parser.add_argument('--plot_loss', action='store_true',
                                  help='If set, plots a scatterplot of loss and loss with attention smoothness during supervised training')
+        self.parser.add_argument('--topk_ensemble_sizes', type=int, nargs='*', default=[],
+                                 help="""If non-empty, also evaluate on the test set at every validation checkpoint
+                                 (every `val_interval` epochs) and cache predictions in memory. After training, for
+                                 each K in this list, average together the test (and val) predictions from the K
+                                 epochs with the best validation loss, and log the resulting metrics to
+                                 '<pred_dir>/topk_ensemble_results.json'. This is a cheap alternative to stochastic
+                                 weight averaging (averaging in prediction space instead of weight space), meant to
+                                 reduce variance from picking a single best checkpoint. Adds extra test-set forward
+                                 passes during training, so leave empty (default, disabled) unless this diagnostic
+                                 is needed. Not supported with --regression_loss hl_gauss.""")
+        self.parser.add_argument('--topk_window_sizes', type=int, nargs='*', default=[],
+                                 help="""If non-empty, also compute a windowed prediction-averaging ensemble for
+                                 each half-width W in this list: average together the val/test predictions of all
+                                 cached eval epochs within W epochs of the single best (lowest val loss) epoch, i.e.
+                                 a CONTIGUOUS window around the best epoch, instead of a global top-K by val loss
+                                 (see --topk_ensemble_sizes). This mirrors how SWA averages a contiguous run of
+                                 near-converged weights rather than cherry-picking the best checkpoints from
+                                 anywhere in training, and adapts automatically to how quickly the model converges.
+                                 Results are logged to '<pred_dir>/window_ensemble_results.json'. Reuses the same
+                                 cached predictions as --topk_ensemble_sizes (triggers the same per-epoch test-set
+                                 caching if that flag is empty), so setting only this flag costs the same as setting
+                                 only --topk_ensemble_sizes. Not supported with --regression_loss hl_gauss.""")
 
         # Model
         self.parser.add_argument('--model', choices={"swin", "transformer", "LINEAR", "swin_pool", "smooth", "patch", "climax_smooth", "climax", "climax_smooth_pool", "convit", "convit_smooth", "convit_2", "climax_smooth_plot", "climax_max_pool", "climax_seqpool",
@@ -178,20 +206,52 @@ class Options(object):
                                  help="""Only applicable for ClimaX. If set, uses depthwise separable convolution as encoder.""")
         self.parser.add_argument('--local_mask', type=int, default=-1,
                                  help="""Only applicable for ClimaX. If set to a non-negative integer, restrict attention to tokens within this distance""")
+        self.parser.add_argument('--head_kinds', type=str, default='',
+                                 help="""With --relative_pos_encoding erpe_headkinds_init or erpe_headkinds_parametric:
+                                 comma-separated 'kind:count' initialisation of the attention heads (counts must sum
+                                 to --num_heads), e.g. 'local:4,ema:6,window:4,cummean:2'.
+                                 kinds: local (peak at offset 0,1,..), ema (exponential decay, multi-scale), window (moving average), cummean (uniform).
+                                 With erpe_headkinds_init, each head gets a full free [2T-1] bias table (initialized
+                                 to this formula, then unconstrained). With erpe_headkinds_parametric, only the
+                                 formula's shape parameter (slope/decay-rate/half-width) is learnable per head, and
+                                 the bias is recomputed from the formula every forward pass -- far fewer parameters,
+                                 structurally smooth. See --relative_pos_encoding in this file and
+                                 models/ts_climax.py:setup_relative_posenc.""")
         self.parser.add_argument('--causal_mask', action='store_true',
                                  help="""Only applicable for ClimaX. If set, uses causal mask in self-attention.""")
         self.parser.add_argument('--reg_lambda', type=float, default=0,
                                  help="""Regularizing weight for loss from attention smoothing.""")
         self.parser.add_argument('--reg_lambda_pool', type=float, default=0,
                                  help="""Regularizing weight for loss from POOLING attention smoothing.""")
+        self.parser.add_argument('--pool_reg_type', choices=['l2smooth', 'l1smooth', 'entropy', 'variance'], default='l2smooth',
+                                 help="""Regularizer applied to the pooling attention [B,H,T] with weight --reg_lambda_pool
+                                 (requires --smooth_attention). l2smooth: squared temporal differences (original behavior);
+                                 l1smooth: absolute differences; entropy: mean attention entropy (favors peaked maps);
+                                 variance: temporal variance of the attention mass / (T-1)^2 (favors one compact interval).""")
         self.parser.add_argument('--lambda_posenc_smoothness', type=float, default=0,
                                  help="""Regularizing weight for loss for POS ENC smoothing.""")
         self.parser.add_argument('--lambda_locality', type=float, default=0, help="Weight for locality loss.")
         self.parser.add_argument('--lambda_erpe_linear', type=float, default=0, help="Weight for ERPE linear loss.")
         self.parser.add_argument('--lambda_focus', type=float, default=0, help="Weight for focus loss.")
         self.parser.add_argument('--lambda_jacobian', type=float, default=0, help="Weight for Jacobian reg loss.")
-        self.parser.add_argument('--lambda_input_grad', type=float, default=0, 
-                                 help="Weight for input gradient regularization (penalize gradient of prediction w.r.t. inputs)")
+        self.parser.add_argument('--lambda_curvature', type=float, default=0,
+                                 help="""Weight for curvature regularization: penalizes excess nonlinearity by
+                                 comparing the model's prediction on an interpolated input (lambd*X1 + (1-lambd)*X2,
+                                 same C-Mixup pairing/coefficient as --lambda_jacobian/--mixtype) against the
+                                 LINEARLY interpolated prediction (lambd*f(X1) + (1-lambd)*f(X2)); the squared
+                                 deviation is a cheap finite-difference curvature estimate (no second-derivative/
+                                 Hessian machinery needed, just 3 forward passes in eval() mode).""")
+        self.parser.add_argument('--lambda_temporal_grad_smooth', type=float, default=0,
+                                 help="""Weight for temporal gradient-smoothness regularization: penalizes
+                                 ||dy/dx_t - dy/dx_{t+1}|| (per-feature-normalized, L1, averaged over features)
+                                 so the model's sensitivity to each timestep varies smoothly over time, instead
+                                 of relying on one noisy timestep while ignoring its near-identical neighbors.
+                                 Different from --lambda_jacobian (penalizes the MAGNITUDE of dy/dx at a point,
+                                 no relation between timesteps) and --lambda_curvature (relates predictions at
+                                 DIFFERENT EXAMPLES via interpolation, not across time within one example).
+                                 Computed directly on the training batch (no extra forward passes needed), via
+                                 a single reverse-mode Jacobian pass in eval() mode -- see
+                                 models/ts_climax.py:temporal_grad_smooth_loss.""")
         self.parser.add_argument('--attention_type', choices=['dot', 'L2', 'krause'], default='dot',
                                  help="""Type of self-attention mechanism.""")
         self.parser.add_argument('--learnable_scale', action='store_true',
@@ -222,6 +282,36 @@ class Options(object):
                                  help="""If set, add bias (attention sink) as a column in key matrix.""")
         self.parser.add_argument('--skip_out_proj', action='store_true',
                                  help="""If set, skip the output projection in attention layer.""")
+        self.parser.add_argument('--attn_gate', action='store_true',
+                                 help="""Only applicable for ClimaX. If set, apply a learnable gated residual
+                                 (LayerScale/ReZero-style) on the self-attention branch: h = h + gamma * SelfAttn(h),
+                                 where gamma is a learnable scalar per layer, initialized to --attn_gate_init (near 0).
+                                 This makes each transformer layer behave like an identity map (i.e. the model reduces
+                                 to a per-timestep MLP, since the feedforward block is untouched) at initialization,
+                                 and the model only learns to use cross-timestep attention where the gradient signal
+                                 justifies it. The learned gamma per layer is also a diagnostic for how much
+                                 cross-timestep interaction the dataset rewards.""")
+        self.parser.add_argument('--attn_gate_init', type=float, default=1e-4,
+                                 help="""Initial value of the learnable attention gate gamma (only used if
+                                 --attn_gate is set). Set to exactly 0 for ReZero-style init (layer is exactly the
+                                 identity/per-timestep-MLP at the start of training), or a small value like
+                                 1e-4/1e-6 for LayerScale-style init.""")
+        self.parser.add_argument('--head_gate', action='store_true',
+                                 help="""Only applicable with --relative_pos_encoding erpe_headkinds_init. Unlike
+                                 --attn_gate (one scalar gating the WHOLE attention branch per layer), this adds
+                                 one learnable scalar gate PER HEAD-KIND (e.g. one for "local", one for "ema", one
+                                 for "window", one for "cummean"), SHARED across all layers (since --head_kinds
+                                 assigns the same kind to a given head index in every layer). The gate multiplies
+                                 that head-kind's attention output (post attn@V, pre output-projection) in every
+                                 layer, initialized to --head_gate_init. This lets the model learn which TYPES of
+                                 cross-timestep dependency are worth their cost on a given dataset (e.g. keep
+                                 "local"/"ema" open, shut off "cummean"/"window") instead of an all-or-nothing
+                                 switch on attention as a whole. Can be combined with --attn_gate (multiplicative).""")
+        self.parser.add_argument('--head_gate_init', type=float, default=0.0,
+                                 help="""Initial value of the learnable per-head-kind gates (only used if
+                                 --head_gate is set). 0 means every head-kind contributes nothing at init (model
+                                 starts equivalent to --head_kinds having no effect, i.e. plain per-timestep MLP
+                                 for this branch); 1 means full strength at init.""")
 
         self.parser.add_argument('--max_seq_len', type=int,
                                  help="""Maximum input sequence length. Determines size of transformer layers.
@@ -250,7 +340,7 @@ class Options(object):
                                  help='Where to inject the absolute positional embedding: at start (add), before seqpool (add/concat), or as learnable offset in the pooling softmax.')
         self.parser.add_argument('--relative_pos_encoding', choices={'alibi', 'erpe_zero_init', 'erpe_uniform_init',
                                                                      'erpe_alibi_init', 'erpe_alibi_init_fixedslopes',
-                                                                     'erpe_convit_init', 'erpe_convalibi_init', 'erpe_convalibi_init_dilated',
+                                                                     'erpe_convit_init', 'erpe_headkinds_init', 'erpe_headkinds_parametric', 'erpe_convalibi_init', 'erpe_convalibi_init_dilated',
                                                                      'erpe_convalibi_init_quadratic', 
                                                                      'erpe_convalibi_init_quadratic_clamped', 'erpe_convalibi_init_clamped',
                                                                      'convit', 'convit_half', 'rope', 'none'}, default='none',
@@ -284,7 +374,7 @@ class Options(object):
                                  help="Stride for input pooling. Only used with sklearn models at this time.")
 
         # Pooling
-        self.parser.add_argument('--pool', type=str, choices=['seqpool', 'average', 'linear', 'seqpool_multihead', 'seqpool_multihead_fc1', 'seqpool_multihead_smoothed', 'seqpool_cls', 'maxpool', 'max_seq_hybrid', 'average_max'], default='linear',
+        self.parser.add_argument('--pool', type=str, choices=['seqpool', 'average', 'linear', 'seqpool_multihead', 'seqpool_multihead_fc1', 'seqpool_multihead_smoothed', 'seqpool_grouped', 'seqpool_cls', 'maxpool', 'max_seq_hybrid', 'average_max'], default='linear',
                                  help='Type of final pooling')
 
         # Oversmoothing related
@@ -298,7 +388,13 @@ class Options(object):
                                 help="""If set, subtract 1/T from attention matrix so that it sums to 0 instead of 1. See https://arxiv.org/pdf/2306.01610""")
 
         # Local-CNN specific
-        self.parser.add_argument('--conv_type', type=str, choices=['hierarchical', 'local', 'per_timestep', 'lstm'], default='hierarchical',
+        self.parser.add_argument('--dcn_rank', type=int, default=0,
+                                 help="With --conv_type dcn: rank of the low-rank cross-layer weights (0 = full-rank DCN-V2).")
+        self.parser.add_argument('--dcn_parallel', action='store_true',
+                                 help="With --conv_type dcn: add a parallel deep MLP branch (DCN parallel structure).")
+        self.parser.add_argument('--input_feature_bank', action='store_true',
+                                 help="local_cnn only: append fixed causal multi-scale temporal features (difference, EMAs, cumulative mean) to each timestep's input. Needs --patch_length 1.")
+        self.parser.add_argument('--conv_type', type=str, choices=['hierarchical', 'local', 'per_timestep', 'lstm', 'dcn'], default='hierarchical',
                                  help='Type of CNN')
         # self.parser.add_argument('--local_cnn2_batch_norm', action='store_true', help='Set to use batchnorm in LocalCNN2.')
         # self.parser.add_argument('--local_cnn2_spectral_norm', action='store_true', help='Set to use spectral norm in LocalCNN2.')

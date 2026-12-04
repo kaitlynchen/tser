@@ -38,7 +38,7 @@ def approx_min_max(values):
         values = torch.cat([v.flatten() for v in values])
     sample_size = min(1000000, values.numel())
     sampled_values = values.flatten()[torch.randint(values.numel(), (sample_size,))]  # NOTE: changed view(-1) to flatten()
-    min_value, max_value = torch.quantile(sampled_values, torch.tensor([0.005, 0.995]).to(sampled_values.device))
+    min_value, max_value = torch.quantile(sampled_values, torch.tensor([0.01, 0.99]).to(sampled_values.device)) # TODO CHanged back just for testing
     return min_value, max_value
 
 

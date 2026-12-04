@@ -61,47 +61,68 @@ elif [ "$DATA" = "LiveFuelMoistureContent" ]; then
     SPLIT="--val_sequential_split"
 fi
 
-
-# OUTPUT FILE
-# OUTPUT_DIR="./output/LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv"
-# OUTPUT_FILE="LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv${DATA}"
-OUTPUT_DIR="./output/LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531"
-OUTPUT_FILE="LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531_${DATA}"
-
-# TUNING
-for LR in 1e-3 1e-2
+# Attention gate ablation (LayerScale/ReZero-style gated residual on the
+# LADAA attention branch, see --attn_gate in options.py):
+#   none      - no gate (original LADAA behavior)
+#   0         - ReZero-style: gamma starts at exactly 0 (layer == per-timestep MLP at init)
+#   convalibi - "Convalibi-scaled" init: gamma starts at CONVIT_SLOPE, i.e. the same
+#               scale already used to initialize the convalibi relative position bias,
+#               so the attention branch starts at a magnitude comparable to (rather
+#               than dwarfed by) the existing local position bias
+for GATE_INIT in none 0 0.1 
 do
-    for CONVIT_SLOPE in 0.25
+    if [ "$GATE_INIT" = "none" ]; then
+        GATE_FLAGS=""
+    else
+        GATE_FLAGS="--attn_gate --attn_gate_init $GATE_INIT"
+    fi
+
+    # OUTPUT FILE
+    # OUTPUT_DIR="./output/LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv"
+    # OUTPUT_FILE="LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv${DATA}"
+    # OUTPUT_DIR="./output/LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531"
+    # OUTPUT_FILE="LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531_${DATA}"
+    # OUTPUT_DIR="./output/ATTNGATE20260817_2LAYER_NEWSCALE_OUTPROJ_NOQKV_CAUSAL"
+    # OUTPUT_FILE="ATTNGATE20260817_2LAYER_NEWSCALE_OUTPROJ_NOQKV_CAUSAL_${DATA}_ATTNGATE=${GATE_INIT}"
+    OUTPUT_DIR="./output/ATTNGATE20260901_NEWSCALE_OUTPROJ_NOQKV"
+    OUTPUT_FILE="ATTNGATE20260901_NEWSCALE_OUTPROJ_NOQKV_${DATA}_ATTNGATE=${GATE_INIT}"
+
+    # TUNING
+    for LR in 1e-4 1e-3 1e-2
     do
-        for LAYERS in 3
+        for CONVIT_SLOPE in 0.25 1 
         do
-            for HEADS in 16
+            for LAYERS in 3
             do
-                for JAC in 0 1e-4 1e-2 1
+                for HEADS in 16
                 do
-                    for SMOOTH in 1e-2
+                    for JAC in 0
                     do
-                        for L1 in 0
+                        for SMOOTH in 0
                         do
-                            for SEED in 0
+                            for L1 in 0
                             do
-                                # BASIC
-                                PARAM_STR="LR=${LR}_POOLSMOOTH=${SMOOTH}_L1=${L1}_SLOPE=${CONVIT_SLOPE}_HEADS=${HEADS}_SEED=${SEED}"
-                                python main.py --output_dir "$OUTPUT_DIR" \
-                                    --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
-                                    --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
-                                    --data_dir $DATA_DIR --data_class tsra \
-                                    --pattern TRAIN --val_ratio 0.2 $SPLIT \
-                                    --epochs 2000 --patience $PATIENCE \
-                                    --lr $LR --batch_size $BS \
-                                    --num_layers $LAYERS --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
-                                    --optimizer RAdam --task regression \
-                                    --plot_loss --plot_accuracy \
-                                    --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
-                                    --pos_encoding learnable_sin_init --where_to_add_abspos before_pool_concat \
-                                    --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE --alibi_min_slope 0.01 --alibi_max_slope 1 \
-                                    --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --num_workers 4 --old_scale --qkv_identity_init \
-                                    --lambda_jacobian $JAC
+                                for SEED in 0
+                                do
+
+                                    # BASIC
+                                    PARAM_STR="LR=${LR}_POOLSMOOTH=${SMOOTH}_L1=${L1}_SLOPE=${CONVIT_SLOPE}_HEADS=${HEADS}_GATE=${GATE_INIT}_SEED=${SEED}"
+                                    python main.py --output_dir "$OUTPUT_DIR" \
+                                        --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+                                        --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+                                        --data_dir $DATA_DIR --data_class tsra \
+                                        --pattern TRAIN --val_ratio 0.2 $SPLIT \
+                                        --epochs 2000 --patience $PATIENCE \
+                                        --lr $LR --batch_size $BS \
+                                        --num_layers $LAYERS --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+                                        --optimizer RAdam --task regression \
+                                        --plot_loss --plot_accuracy \
+                                        --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
+                                        --pos_encoding learnable_sin_init --where_to_add_abspos before_pool_concat \
+                                        --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE \
+                                        --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --num_workers 4  \
+                                        --lambda_jacobian $JAC $GATE_FLAGS
+                                done
                             done
                         done
                     done
@@ -109,12 +130,68 @@ do
             done
         done
     done
-done
-# --mixtype kde
-#--alibi_min_slope 0.1 --alibi_max_slope 100 \
+    # --mixtype kde
+    #--alibi_min_slope 0.1 --alibi_max_slope 100 \
 
-# TEST
-python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
+    # TEST
+    python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
+done
+
+# # OUTPUT FILE
+# # OUTPUT_DIR="./output/LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv"
+# # OUTPUT_FILE="LADAA7_OLDSCALE_20260428_MIXUP_beforepoolconcat_qkv${DATA}"
+# # OUTPUT_DIR="./output/LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531"
+# # OUTPUT_FILE="LADAA7_OLDSCALE_ALIBISMALL_QKV_20260531_${DATA}"
+# OUTPUT_DIR="./output/LADAAREPRO_20260608_NEWCODE_REVERTALIBI_NEWSCALE_OUTPROJ"
+# OUTPUT_FILE="LADAAREPRO_20260608_NEWCODE_REVERTALIBI_NEWSCALE_OUTPROJ_${DATA}"
+
+# # TUNING
+# for LR in 1e-3 1e-2
+# do
+#     for CONVIT_SLOPE in 0.25
+#     do
+#         for LAYERS in 2 3
+#         do
+#             for HEADS in 16
+#             do
+#                 for JAC in 0 1e-2
+#                 do
+#                     for SMOOTH in 1e-2
+#                     do
+#                         for L1 in 0
+#                         do
+#                             for SEED in 0
+#                             do
+#                                 # BASIC
+#                                 PARAM_STR="LR=${LR}_POOLSMOOTH=${SMOOTH}_L1=${L1}_SLOPE=${CONVIT_SLOPE}_HEADS=${HEADS}_SEED=${SEED}"
+#                                 python main.py --output_dir "$OUTPUT_DIR" \
+#                                     --seed $SEED --name "${OUTPUT_FILE}_${PARAM_STR}"  \
+#                                     --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls" \
+#                                     --data_dir $DATA_DIR --data_class tsra \
+#                                     --pattern TRAIN --val_ratio 0.2 $SPLIT \
+#                                     --epochs 2000 --patience $PATIENCE \
+#                                     --lr $LR --batch_size $BS \
+#                                     --num_layers $LAYERS --num_heads $HEADS --d_model 128 --dim_feedforward 256 \
+#                                     --optimizer RAdam --task regression \
+#                                     --plot_loss --plot_accuracy \
+#                                     --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
+#                                     --pos_encoding learnable_sin_init --where_to_add_abspos before_pool_concat \
+#                                     --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE \
+#                                     --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --num_workers 4  \
+#                                     --lambda_jacobian $JAC
+#                             done
+#                         done
+#                     done
+#                 done
+#             done
+#         done
+#     done
+# done
+# # --mixtype kde
+# #--alibi_min_slope 0.1 --alibi_max_slope 100 \
+
+# # TEST
+# python test_best.py --records_file "${OUTPUT_DIR}/${OUTPUT_FILE}.xls"
 
 
 # # OUTPUT FILE
