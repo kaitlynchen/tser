@@ -175,12 +175,35 @@ def main(config):
     # Note: currently a validation set must exist, either with `val_pattern` or `val_ratio`
     # Using a `val_pattern` means that `val_ratio` == 0 and `test_ratio` == 0
     if config["val_ratio"] > 0:
-        if config["val_temporal_split"]:
+        if config["cv_num_folds"] > 1:
+            # K-fold split (for split-diversity ensembling, see split_ensemble.py): this run holds out
+            # fold `cv_fold` of `cv_num_folds` as val. Folds are contiguous blocks when
+            # --val_temporal_split / --val_sequential_split is set (so each val block is a
+            # "future"/held-out slice like the single-split variants), else shuffled with a fixed
+            # seed shared by all folds (so folds are disjoint and cover the data).
+            assert 0 <= config["cv_fold"] < config["cv_num_folds"], "--cv_fold must be in [0, --cv_num_folds)"
+            if config["val_temporal_split"]:
+                my_data.time_df["example_idx"] = my_data.time_df.index
+                start_times = my_data.time_df.groupby('example_idx').first()
+                ordered_ids = np.array(start_times.sort_values("time_int").index)
+            else:
+                ordered_ids = np.array(my_data.all_IDs)
+                if not config["val_sequential_split"]:
+                    ordered_ids = np.random.RandomState(1337).permutation(ordered_ids)
+            fold_ids = np.array_split(ordered_ids, config["cv_num_folds"])
+            val_indices = fold_ids[config["cv_fold"]]
+            train_indices = np.concatenate([f for i, f in enumerate(fold_ids) if i != config["cv_fold"]])
+            print("CV split: fold {}/{}, {} train / {} val".format(
+                config["cv_fold"], config["cv_num_folds"], len(train_indices), len(val_indices)))
+        elif config["val_temporal_split"]:
             my_data.time_df["example_idx"] = my_data.time_df.index
             start_times = my_data.time_df.groupby('example_idx').first()  # Start time of each example
+            print("VAL TEMPORAL SPLIT START TIMES", start_times)
             threshold = np.quantile(start_times["time_int"], 1 - config['val_ratio'])
             train_indices = start_times[start_times["time_int"] < threshold].index  # example_idx became index after groupby
             val_indices = start_times[start_times["time_int"] >= threshold].index
+            print("Train indices", train_indices)
+            print("Val indices", val_indices)
         elif config["val_sequential_split"]:
             cutoff = int(len(my_data.all_IDs) * (1 - config["val_ratio"]))
             print("Sequential split, Train indices", my_data.all_IDs)
@@ -338,6 +361,16 @@ def main(config):
     need_attn_weights=((config["model"] in ["smooth", "climax_smooth", "convit_smooth", "climax_smooth_plot", "climax_smooth_pool", "climax_max_pool", "climax_seqpool", "local_cnn", "local_cnn2", "transformer"]) and config["smooth_attention"]) or config["model"] == "transformer"
     use_smoothing = need_attn_weights and config["task"] == "regression"
 
+    # Top-K / windowed prediction-averaging ensemble (cheap alternative to SWA,
+    # see --topk_ensemble_sizes / --topk_window_sizes). Both reuse the same cached
+    # per-epoch val/test predictions, so enabling either (or both) costs the same.
+    topk_sizes = sorted(set(config.get("topk_ensemble_sizes") or []))
+    topk_window_sizes = sorted(set(config.get("topk_window_sizes") or []))
+    do_topk_ensemble = (len(topk_sizes) > 0 or len(topk_window_sizes) > 0) and test_data is not None
+    if do_topk_ensemble and config.get("regression_loss", "mse") == "hl_gauss":
+        logger.warning("--topk_ensemble_sizes/--topk_window_sizes are not supported with --regression_loss hl_gauss; disabling.")
+        do_topk_ensemble = False
+
     if config["test_only"] == "testset":  # Only evaluate and skip training
         dataset_class, collate_fn, runner_class = pipeline_factory(config)
         test_dataset = dataset_class(test_data, test_indices)
@@ -429,6 +462,28 @@ def main(config):
         console=config["console"],
     )
 
+    # For top-K prediction-averaging ensemble: built early (before training) so it can be
+    # re-run at every validation checkpoint using the model's live (in-training) weights.
+    topk_test_evaluator = None
+    if do_topk_ensemble:
+        topk_test_dataset = dataset_class(test_data, test_indices, timestep_indices=timestep_indices)
+        topk_test_loader = DataLoader(
+            dataset=topk_test_dataset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=config["num_workers"],
+            pin_memory=True,
+            collate_fn=lambda x: collate_fn(x, max_len=model.max_len),
+        )
+        topk_test_evaluator = runner_class(
+            model,
+            topk_test_loader,
+            device,
+            loss_module,
+            print_interval=config["print_interval"],
+            console=config["console"],
+        )
+
     tensorboard_writer = SummaryWriter(config["tensorboard_dir"])
 
     # initialize with +inf or -inf depending on key metric
@@ -461,11 +516,20 @@ def main(config):
     train_losses_erpe_linear = []
     train_losses_focus = []
     train_losses_jacobian = []
-    train_losses_input_grad = []
+    train_losses_curvature = []
+    train_losses_temporal_grad_smooth = []
     val_epochs = []
     val_losses = []
     all_val_preds = []
-    
+
+    # Top-K prediction-averaging ensemble bookkeeping (see --topk_ensemble_sizes)
+    topk_epochs = []
+    topk_val_losses = []
+    topk_val_preds = []
+    topk_test_preds = []
+    topk_val_targets = None
+    topk_test_targets = None
+
     # Oversmoothing metrics tracking
     oversmoothing_epochs = []
     oversmoothing_effective_ranks = []
@@ -487,11 +551,13 @@ def main(config):
     best_val_predictions = None
     best_val_targets = None
 
+
+    print("MODEL", model)
     for epoch in tqdm(range(start_epoch + 1, config["epochs"] + 1), desc="Training Epoch", position=0, leave=True):
         mark = epoch if config["save_all"] else "last"
         epoch_start_time = time.time()
         # dictionary of aggregate epoch metrics
-        aggr_metrics_train, _, _, supervised_loss, supervised_smoothness_loss, pool_smoothness_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, input_grad_loss, oversmoothing_summary = trainer.train_epoch(config, epoch, keep_predictions=True, require_padding=require_padding, use_smoothing=use_smoothing, need_attn_weights=need_attn_weights)
+        aggr_metrics_train, _, _, supervised_loss, supervised_smoothness_loss, pool_smoothness_loss, posenc_loss, locality_loss, erpe_linear_loss, focus_loss, jacobian_loss, curvature_loss, temporal_grad_smooth_loss, oversmoothing_summary = trainer.train_epoch(config, epoch, keep_predictions=True, require_padding=require_padding, use_smoothing=use_smoothing, need_attn_weights=need_attn_weights)
         train_epochs.append(epoch)
         train_losses_sup.append(supervised_loss)
         train_losses_smoothness.append(supervised_smoothness_loss)
@@ -501,7 +567,8 @@ def main(config):
         train_losses_erpe_linear.append(erpe_linear_loss)
         train_losses_focus.append(focus_loss)
         train_losses_jacobian.append(jacobian_loss)
-        train_losses_input_grad.append(input_grad_loss)
+        train_losses_curvature.append(curvature_loss)
+        train_losses_temporal_grad_smooth.append(temporal_grad_smooth_loss)
         
         # Store oversmoothing metrics if tracking is enabled
         if oversmoothing_summary is not None and len(oversmoothing_summary['effective_rank']) > 0:
@@ -534,6 +601,20 @@ def main(config):
                     tensorboard_writer.add_scalar(f'oversmoothing/same_diff_ratio_layer_{layer_idx}', val, epoch)
                 for layer_idx, val in enumerate(oversmoothing_summary['attention_effective_rank']):
                     tensorboard_writer.add_scalar(f'oversmoothing/attention_effective_rank_layer_{layer_idx}', val, epoch)
+
+        # Log learned attention-gate values (LayerScale/ReZero-style gamma per layer), if enabled.
+        # Diagnostic for how much cross-timestep attention the model/dataset ends up using.
+        if config.get('attn_gate', False) and hasattr(model, 'get_attn_gate_values'):
+            for layer_idx, gamma in enumerate(model.get_attn_gate_values()):
+                tensorboard_writer.add_scalar(f'attn_gate/gamma_layer_{layer_idx}', gamma, epoch)
+
+        # Log learned per-head-kind gate values, if enabled. Diagnostic for which TYPES of
+        # cross-timestep dependency (local/ema/window/cummean) the model/dataset ends up using.
+        if config.get('head_gate', False) and hasattr(model, 'get_head_gate_values'):
+            head_gate_values = model.get_head_gate_values()
+            if head_gate_values is not None:
+                for kind, val in head_gate_values.items():
+                    tensorboard_writer.add_scalar(f'head_gate/{kind}', val, epoch)
 
         if config["baseline"] is not None:
             # early prediction
@@ -602,6 +683,27 @@ def main(config):
             val_losses.append(aggr_metrics_val['loss'])
             all_val_preds.append(predictions)
 
+            # Top-K prediction-averaging ensemble: cache this epoch's val + test predictions,
+            # keyed by this epoch's val loss (used later to pick the top-K epochs).
+            if do_topk_ensemble:
+                with torch.no_grad():
+                    _, _, test_preds_epoch, test_targets_epoch = topk_test_evaluator.evaluate(
+                        epoch,
+                        config,
+                        keep_predictions=True,
+                        require_padding=require_padding,
+                        keep_all=True,
+                        need_attn_weights=need_attn_weights,
+                    )
+                topk_epochs.append(epoch)
+                topk_val_losses.append(aggr_metrics_val["loss"])
+                topk_val_preds.append(predictions)
+                topk_test_preds.append(test_preds_epoch)
+                if topk_val_targets is None:
+                    topk_val_targets = targets
+                if topk_test_targets is None:
+                    topk_test_targets = test_targets_epoch
+
             # If this was a new best model, save validation predictions/targets, and reset
             # the "num_epochs_no_improvement" counter
             if best_value != old_best_value:
@@ -661,6 +763,77 @@ def main(config):
             val_loader.dataset.update()
         tqdm._instances.clear()  # https://stackoverflow.com/questions/41707229/why-is-tqdm-printing-to-a-newline-instead-of-updating-the-same-line/57072638#57072638
 
+    # Top-K prediction-averaging ensemble: for each K, average together the test (and val)
+    # predictions of the K epochs with the lowest validation loss, and log the resulting metrics.
+    # Cheap alternative to SWA (averages in prediction space instead of weight space), meant
+    # to reduce variance from relying on a single best-checkpoint epoch.
+    if do_topk_ensemble and len(topk_epochs) > 0 and len(topk_sizes) > 0:
+        topk_ensemble_results = {}
+        order = np.argsort(topk_val_losses)  # ascending: lowest (best) val loss first
+        for k in topk_sizes:
+            k_eff = min(k, len(order))
+            top_idx = order[:k_eff]
+            avg_val_pred = np.mean(np.stack([topk_val_preds[i] for i in top_idx], axis=0), axis=0)
+            avg_test_pred = np.mean(np.stack([topk_test_preds[i] for i in top_idx], axis=0), axis=0)
+            val_loss_topk = float(np.mean((avg_val_pred - topk_val_targets) ** 2))
+            test_loss_topk = float(np.mean((avg_test_pred - topk_test_targets) ** 2))
+            topk_ensemble_results[str(k)] = {
+                "k_requested": k,
+                "k_effective": int(k_eff),
+                "epochs_used": [int(topk_epochs[i]) for i in top_idx],
+                "val_loss": val_loss_topk,
+                "test_loss": test_loss_topk,
+            }
+            logger.info(
+                "Top-K ensemble (K={}, {} epochs used {}): val loss={:.4f}, test loss={:.4f}".format(
+                    k, k_eff, topk_ensemble_results[str(k)]["epochs_used"], val_loss_topk, test_loss_topk
+                )
+            )
+
+        topk_results_path = os.path.join(config["pred_dir"], "topk_ensemble_results.json")
+        with open(topk_results_path, "w") as f:
+            json.dump(topk_ensemble_results, f, indent=4)
+        logger.info("Saved top-K ensemble results to '{}'".format(topk_results_path))
+
+    # Windowed prediction-averaging ensemble: instead of a global top-K by val loss (which
+    # can span very different points in training -- e.g. epoch 18 alongside epoch 225 -- see
+    # VAL_TEST_CORRELATION_NOTES.md), average over a CONTIGUOUS window of epochs around the
+    # single best (lowest val loss) epoch. This mirrors how SWA averages a contiguous run of
+    # near-converged weights rather than cherry-picking the best checkpoints from anywhere in
+    # training, and adapts automatically to how quickly the model converges (a fast-converging
+    # run naturally has fewer eval points within a given epoch-distance of the best epoch, so
+    # there is no need to hand-tune K down for it).
+    if do_topk_ensemble and len(topk_epochs) > 0 and len(topk_window_sizes) > 0:
+        window_ensemble_results = {}
+        best_idx = int(np.argmin(topk_val_losses))
+        best_epoch = topk_epochs[best_idx]
+        topk_epochs_arr = np.array(topk_epochs)
+        for w in topk_window_sizes:
+            window_idx = np.where(np.abs(topk_epochs_arr - best_epoch) <= w)[0]
+            avg_val_pred = np.mean(np.stack([topk_val_preds[i] for i in window_idx], axis=0), axis=0)
+            avg_test_pred = np.mean(np.stack([topk_test_preds[i] for i in window_idx], axis=0), axis=0)
+            val_loss_w = float(np.mean((avg_val_pred - topk_val_targets) ** 2))
+            test_loss_w = float(np.mean((avg_test_pred - topk_test_targets) ** 2))
+            window_ensemble_results[str(w)] = {
+                "window_halfwidth": w,
+                "best_epoch": int(best_epoch),
+                "n_epochs_used": int(len(window_idx)),
+                "epochs_used": [int(topk_epochs[i]) for i in window_idx],
+                "val_loss": val_loss_w,
+                "test_loss": test_loss_w,
+            }
+            logger.info(
+                "Windowed ensemble (W={}, {} epochs used, range [{},{}], best_epoch={}): val loss={:.4f}, test loss={:.4f}".format(
+                    w, len(window_idx), int(topk_epochs_arr[window_idx].min()), int(topk_epochs_arr[window_idx].max()),
+                    best_epoch, val_loss_w, test_loss_w
+                )
+            )
+
+        window_results_path = os.path.join(config["pred_dir"], "window_ensemble_results.json")
+        with open(window_results_path, "w") as f:
+            json.dump(window_ensemble_results, f, indent=4)
+        logger.info("Saved windowed ensemble results to '{}'".format(window_results_path))
+
     # Scatterplot on validation set
     if best_val_predictions is None:
         print("best_val_predictions is None")
@@ -701,6 +874,9 @@ def main(config):
         # Evaluate on test dataset, plot scatterplot
         with torch.no_grad():
             aggr_metrics_test, per_batch_test, predictions_test, targets_test = test_evaluator.evaluate(best_metrics["epoch"], config=config, keep_predictions=True, require_padding=require_padding, need_attn_weights=need_attn_weights)
+            # Saved so predictions can be ensembled across runs (see split_ensemble.py)
+            np.savez(os.path.join(config["pred_dir"], "test_predictions.npz"),
+                     predictions=predictions_test, targets=targets_test, epoch=best_metrics["epoch"])
             if config["plot_accuracy"]:
                 visualization_utils.plot_single_scatter_file(predictions_test, targets_test, "predicted", "true", config['plot_dir'],
                                                              title_description=f"{config['experiment_name']}",
@@ -723,8 +899,10 @@ def main(config):
             plt.plot(train_epochs[1:], train_losses_focus[1:], label="Focus loss")
         if config["lambda_jacobian"] > 0:
             plt.plot(train_epochs[1:], train_losses_jacobian[1:], label="Jacobian loss")
-        if config["lambda_input_grad"] > 0:
-            plt.plot(train_epochs[1:], train_losses_input_grad[1:], label="Input gradient loss")
+        if config["lambda_curvature"] > 0:
+            plt.plot(train_epochs[1:], train_losses_curvature[1:], label="Curvature loss")
+        if config["lambda_temporal_grad_smooth"] > 0:
+            plt.plot(train_epochs[1:], train_losses_temporal_grad_smooth[1:], label="Temporal grad smoothness loss")
         plt.plot(val_epochs[1:], val_losses[1:], label="Val loss (MSE)")
         plt.ylabel("Loss")
         plt.xlabel("Epoch")
@@ -936,6 +1114,10 @@ def main(config):
             config["key_metric"], aggr_metrics_test[config["key_metric"]], aggr_metrics_test
         )
     )
+    if config.get('attn_gate', False) and hasattr(model, 'get_attn_gate_values'):
+        logger.info("Final attention gate (gamma) values per layer: {}".format(model.get_attn_gate_values()))
+    if config.get('head_gate', False) and hasattr(model, 'get_head_gate_values'):
+        logger.info("Final per-head-kind gate values: {}".format(model.get_head_gate_values()))
     logger.info("All Done!")
 
     total_runtime = time.time() - total_start_time

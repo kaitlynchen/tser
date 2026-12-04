@@ -313,8 +313,10 @@ def main(config):
         from sklearn.neural_network import MLPRegressor
         model = MLPRegressor(random_state=args.seed, max_iter=500)
         search_params = {
-            "hidden_layer_sizes": [(100,), (100, 50), (100, 100)],
-            "alpha": loguniform(0.0001, 0.1)  #loc=0.0001, scale=0.1)
+            "hidden_layer_sizes": [(256, 256)], #[(100,), (100, 50), (100, 100)],
+            "learning_rate_init": loguniform(0.0001, 0.1),  #loc=0.0001, scale=0.1)
+            "alpha": loguniform(1e-5, 1e-2),  #loc=0.0001, scale=0.1)
+            "early_stopping": [True],
         }
         regressor = RandomizedSearchCV(model, search_params, cv=3, random_state=args.seed)
     else:

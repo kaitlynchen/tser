@@ -46,7 +46,9 @@ def model_factory(config, data):
                             patch_size=config['patch_length'], stride=config['stride'],
                             conv_type=config['conv_type'], pool=config['pool'],
                             pos_encoding=config['pos_encoding'], where_to_add_abspos=config['where_to_add_abspos'],
-                            num_heads=config['num_heads'], old_scale=config['old_scale'])
+                            num_heads=config['num_heads'], old_scale=config['old_scale'], num_conv_layers=config['num_layers'],
+                            dcn_rank=config.get('dcn_rank', 0), dcn_parallel=config.get('dcn_parallel', False),
+                            input_feature_bank=config.get('input_feature_bank', False))
         # elif config['model'] == 'local_cnn2':
         #     return LocalCNN2(in_channels=feat_dim, max_len=max_seq_len, num_classes=num_labels, embed_dim=config['d_model'],
         #                     patch_size=config['patch_length'], stride=config['stride'],
@@ -61,11 +63,51 @@ def model_factory(config, data):
         raise ValueError("Model class for task '{}' does not exist".format(task))
 
 
+class CrossNet(nn.Module):
+    """
+    DCN-V2 cross network (Wang et al. 2021, arXiv 2008.13535) applied independently at every timestep.
+    Cross layer: x_{l+1} = x_0 * (W x_l + b) + x_l  (elementwise product with the layer-0 input gives explicit
+    multiplicative interactions; degree grows by one per layer). With rank > 0, W = U V (low-rank, cheaper).
+    If `parallel`, a deep MLP branch on x_0 is concatenated with the cross output (DCN "parallel" structure).
+    Input and output are [B, D, T]; the last op is a linear layer (no activation), like the plain per-timestep MLP.
+    """
+    def __init__(self, dim, num_layers, rank=0, parallel=False):
+        super().__init__()
+        self.in_norm = nn.BatchNorm1d(dim)  # x_0 * (W x) can blow up if x_0 is large; normalise the input
+        self.down = nn.ModuleList()
+        self.up = nn.ModuleList()
+        for _ in range(num_layers):
+            if rank > 0:
+                self.down.append(nn.Conv1d(dim, rank, 1, bias=False))
+                self.up.append(nn.Conv1d(rank, dim, 1))
+            else:
+                self.down.append(nn.Identity())
+                self.up.append(nn.Conv1d(dim, dim, 1))
+        self.cross_norm = nn.BatchNorm1d(dim)
+        self.deep = None
+        if parallel:
+            self.deep = nn.Sequential(
+                nn.Conv1d(dim, dim, 1), nn.BatchNorm1d(dim), nn.ReLU(),
+                nn.Conv1d(dim, dim, 1), nn.BatchNorm1d(dim), nn.ReLU())
+        self.out = nn.Conv1d(dim * (2 if parallel else 1), dim, 1)
+
+    def forward(self, x):
+        x0 = self.in_norm(x)
+        h = x0
+        for down, up in zip(self.down, self.up):
+            h = x0 * up(down(h)) + h
+        h = self.cross_norm(h)
+        if self.deep is not None:
+            h = torch.cat([h, self.deep(x0)], dim=1)
+        return self.out(h)
+
+
 class LocalCNN(nn.Module):
-    def __init__(self, in_channels, max_len=144, num_classes=1, embed_dim=256, 
+    def __init__(self, in_channels, max_len=144, num_classes=1, embed_dim=256,
                  patch_size=1, stride=1, conv_type="per_timestep", pool="seqpool_multihead",
                  pos_encoding="learnable_sin_init", where_to_add_abspos="before_pooling_concat",
-                 num_heads=16, old_scale=False):
+                 num_heads=16, old_scale=False, num_conv_layers=3, dcn_rank=0, dcn_parallel=False,
+                 input_feature_bank=False):
         """
         conv_type can be hierarchical or local
 
@@ -73,6 +115,9 @@ class LocalCNN(nn.Module):
         average, or linear.
 
         if posenc is True, add a positional encoding right before the pooling. NOT IMPLEMENTED YET
+
+        num_conv_layers controls the depth of the conv/LSTM backbone (number of Conv1d layers for
+        "local"/"per_timestep"/"hierarchical", or number of stacked layers for "lstm").
         """
         super().__init__()
         self.in_channels = in_channels
@@ -87,6 +132,10 @@ class LocalCNN(nn.Module):
         self.where_to_add_abspos = where_to_add_abspos
         self.num_heads = num_heads
         self.old_scale = old_scale
+        self.num_conv_layers = num_conv_layers
+        self.input_feature_bank = input_feature_bank
+        if input_feature_bank:
+            assert patch_size == 1, "--input_feature_bank requires patch_length 1"
 
         # Embedding layer
         if self.where_to_add_abspos == "start_concat":
@@ -96,42 +145,39 @@ class LocalCNN(nn.Module):
             content_embed_dim = embed_dim
         self.content_embed_dim = content_embed_dim
 
-        self.embed_layer = nn.Linear(patch_size*in_channels, content_embed_dim)  # Each patch has patch_size*num_variables (P*V) elements. Map to embed_dim/2 (D/2).
+        feat_mult = 1 + 1 + len(self.BANK_DECAYS) + 1 if input_feature_bank else 1  # x, diff, EMAs, cummean
+        self.embed_layer = nn.Linear(patch_size*in_channels*feat_mult, content_embed_dim)  # Each patch has patch_size*num_variables (P*V) elements. Map to embed_dim/2 (D/2).
         self.seq_len = int((max_len - patch_size) / stride + 1)  # Number of patches in time dimension, AFTER PATCHING
 
         if self.conv_type == "hierarchical":  # Gradually reduces number of timesteps
-            self.conv = nn.Sequential(
-                nn.Conv1d(embed_dim, embed_dim, 3, 1),
-                nn.ReLU(),
-                nn.AvgPool1d(2, 2),
-                nn.Conv1d(embed_dim, embed_dim, 3, 1),
-                nn.ReLU(),
-                nn.AvgPool1d(2, 2),
-                nn.Conv1d(embed_dim, embed_dim, 3, 1),
-                nn.AvgPool1d(2, 2),
-            )
+            layers = []
+            for i in range(self.num_conv_layers):
+                layers.append(nn.Conv1d(embed_dim, embed_dim, 3, 1))
+                if i < self.num_conv_layers - 1:  # No activation after last conv layer
+                    layers.append(nn.ReLU())
+                layers.append(nn.AvgPool1d(2, 2))
+            self.conv = nn.Sequential(*layers)
         elif self.conv_type == "local":  # No reducing number of timesteps
-            self.conv = nn.Sequential(
-                nn.Conv1d(embed_dim, embed_dim, 5, 1, padding='same'),
-                nn.BatchNorm1d(embed_dim),
-                nn.ReLU(),
-                nn.Conv1d(embed_dim, embed_dim, 5, 1, dilation=3, padding='same'),
-                nn.BatchNorm1d(embed_dim),
-                nn.ReLU(),
-                nn.Conv1d(embed_dim, embed_dim, 5, 1, dilation=5, padding='same'),
-            )
+            layers = []
+            for i in range(self.num_conv_layers):
+                dilation = 2 * i + 1  # 1, 3, 5, 7, ...
+                layers.append(nn.Conv1d(embed_dim, embed_dim, 5, 1, dilation=dilation, padding='same'))
+                if i < self.num_conv_layers - 1:  # No norm/activation after last conv layer
+                    layers.append(nn.BatchNorm1d(embed_dim))
+                    layers.append(nn.ReLU())
+            self.conv = nn.Sequential(*layers)
         elif self.conv_type == "per_timestep":
-            self.conv = nn.Sequential(
-                nn.Conv1d(embed_dim, embed_dim, 1, 1),
-                nn.BatchNorm1d(embed_dim),
-                nn.ReLU(),
-                nn.Conv1d(embed_dim, embed_dim, 1, 1),
-                nn.BatchNorm1d(embed_dim),
-                nn.ReLU(),
-                nn.Conv1d(embed_dim, embed_dim, 1, 1),
-            )
+            layers = []
+            for i in range(self.num_conv_layers):
+                layers.append(nn.Conv1d(embed_dim, embed_dim, 1, 1))
+                if i < self.num_conv_layers - 1:  # No norm/activation after last conv layer
+                    layers.append(nn.BatchNorm1d(embed_dim))
+                    layers.append(nn.ReLU())
+            self.conv = nn.Sequential(*layers)
+        elif self.conv_type == "dcn":
+            self.conv = CrossNet(embed_dim, self.num_conv_layers, rank=dcn_rank, parallel=dcn_parallel)
         elif self.conv_type == "lstm":
-            self.conv = nn.LSTM(embed_dim, embed_dim, num_layers=2, batch_first=True)
+            self.conv = nn.LSTM(embed_dim, embed_dim, num_layers=self.num_conv_layers, batch_first=True)
         else:
             raise ValueError("invalid conv_type")
 
@@ -167,6 +213,25 @@ class LocalCNN(nn.Module):
         self.pos_drop = nn.Dropout(p=0.1)
 
 
+    BANK_DECAYS = (0.5, 0.8, 0.95)
+
+    def _feature_bank(self, x):
+        """
+        Fixed causal multi-scale temporal features. x: [B, T, C] -> [B, T, C*(3+len(BANK_DECAYS))]:
+        x_t, x_t - x_{t-1}, EMAs (several decays), cumulative mean.
+        """
+        B, T, C = x.shape
+        diff = torch.cat([torch.zeros_like(x[:, :1]), x[:, 1:] - x[:, :-1]], dim=1)
+        emas = []
+        for decay in self.BANK_DECAYS:
+            prev, out = x[:, 0], [x[:, 0]]
+            for t in range(1, T):
+                prev = decay * prev + (1 - decay) * x[:, t]
+                out.append(prev)
+            emas.append(torch.stack(out, dim=1))
+        cummean = x.cumsum(dim=1) / torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        return torch.cat([x, diff, *emas, cummean], dim=2)
+
     def forward(self, x, plot_dir=None, return_embeddings=False):
         """
         x should have shape [B, T, input_vars]
@@ -175,6 +240,8 @@ class LocalCNN(nn.Module):
         x = rearrange(x, "b t_orig v -> b v t_orig")
         x = x.unfold(dimension=-1, size=self.patch_size, step=self.stride) # [B, V, T (num_patches), P (patch_size)]
         x = rearrange(x, "b v t p -> b t (v p)")  # [B, T, V*P]
+        if self.input_feature_bank:
+            x = self._feature_bank(x)
         if self.old_scale:
             x = self.embed_layer(x)
         else:
@@ -207,7 +274,7 @@ class LocalCNN(nn.Module):
             visualization_utils.visualize_absolute_posenc(self.pos_embed, plot_dir)
 
         # Visualize SeqPool attention weights
-        if plot_dir is not None and self.pool in ["seqpool", "seqpool_multihead", "seqpool_multihead_smoothed"]:
+        if plot_dir is not None and self.pool in ["seqpool", "seqpool_multihead", "seqpool_multihead_smoothed", "seqpool_grouped"]:
             visualization_utils.visualize_pooling_attn(pooling_attn, plot_dir)
 
         if return_embeddings:
@@ -225,6 +292,12 @@ class LocalCNN(nn.Module):
 
     def predict_summed(self, func, input):
         return ClimaX.predict_summed(self, func, input)
+
+    def curvature_loss(self, X1, X2, lambd):
+        return ClimaX.curvature_loss(self, X1, X2, lambd)
+
+    def temporal_grad_smooth_loss(self, input):
+        return ClimaX.temporal_grad_smooth_loss(self, input)
 
 
 

@@ -98,7 +98,7 @@ do
                                     --model climax_smooth --patch_length $PATCH --stride $STRIDE --smooth_attention --normalize_label \
                                     --pos_encoding learnable_sin_init --where_to_add_abspos start_concat \
                                     --relative_pos_encoding erpe_convalibi_init --where_to_add_relpos only_relpos --convit_slope $CONVIT_SLOPE --alibi_min_slope 0.01 --alibi_max_slope 10 \
-                                    --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --lambda_input_grad $LAMBDA_INPUT_GRAD --num_workers 4 
+                                    --pool seqpool_multihead --reg_lambda_pool $SMOOTH --reg_lambda $SMOOTH --l1_reg $L1 --lambda_jacobian $LAMBDA_INPUT_GRAD --num_workers 4 
                             done
                         done
                     done

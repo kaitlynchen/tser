@@ -90,6 +90,7 @@ def model_factory(config, data):
                           convit_slope=config['convit_slope'],
                           alibi_min_slope=config['alibi_min_slope'],
                           alibi_max_slope=config['alibi_max_slope'],
+                          head_kinds=config.get('head_kinds', ''),
                          pool=config['pool'],
                          attention_type=config['attention_type'],
                          learnable_scale=config.get('learnable_scale', False),
@@ -105,7 +106,11 @@ def model_factory(config, data):
                           tied_qk=config['tied_qk'],
                           key_bias=config['key_bias'],
                           residual_weight=config['residual_weight'],
-                          skip_out_proj=config.get('skip_out_proj', False))
+                          skip_out_proj=config.get('skip_out_proj', False),
+                          attn_gate=config.get('attn_gate', False),
+                          attn_gate_init=config.get('attn_gate_init', 1e-4),
+                          head_gate=config.get('head_gate', False),
+                          head_gate_init=config.get('head_gate_init', 0.0))
     else:
         raise ValueError("Model class for task '{}' does not exist".format(task))
 
@@ -176,6 +181,7 @@ class ClimaX(nn.Module):
         convit_slope=1.0,
         alibi_max_slope=4.0,
         alibi_min_slope=0.25,
+        head_kinds='',
         attention_type='dot',
         learnable_scale=False,
         old_scale=False,
@@ -191,6 +197,10 @@ class ClimaX(nn.Module):
         key_bias=False,
         residual_weight=False,
         skip_out_proj=False,
+        attn_gate=False,
+        attn_gate_init=1e-4,
+        head_gate=False,
+        head_gate_init=0.0,
     ):
         super().__init__()
 
@@ -209,6 +219,7 @@ class ClimaX(nn.Module):
         self.convit_slope = convit_slope
         self.alibi_max_slope = alibi_max_slope
         self.alibi_min_slope = alibi_min_slope
+        self.head_kinds = head_kinds
         self.alibi_heads = num_heads
         self.agg_vars = agg_vars
         self.conv_transformer = conv_transformer
@@ -228,6 +239,11 @@ class ClimaX(nn.Module):
         self.centered_attn = centered_attn
         self.pre_norm = pre_norm
         self.residual_weight = residual_weight
+        self.skip_out_proj = skip_out_proj
+        self.attn_gate = attn_gate
+        self.attn_gate_init = attn_gate_init
+        self.head_gate = head_gate
+        self.head_gate_init = head_gate_init
 
         if self.where_to_add_abspos == "start_concat":
             content_embed_dim = embed_dim // 2
@@ -288,7 +304,8 @@ class ClimaX(nn.Module):
                 conv_projection=conv_projection, attention_type=attention_type, learnable_scale=learnable_scale, old_scale=old_scale,
                 krause_sigma_init=krause_sigma_init, krause_top_k=krause_top_k,
                 lambda_neutreno=lambda_neutreno, attn_scale=attn_scale, feat_scale=feat_scale, centered_attn=centered_attn, pre_norm=self.pre_norm,
-                qkv_identity_init=qkv_identity_init, tied_qk=tied_qk, key_bias=key_bias, residual_weight=residual_weight, skip_out_proj=skip_out_proj)
+                qkv_identity_init=qkv_identity_init, tied_qk=tied_qk, key_bias=key_bias, residual_weight=residual_weight, skip_out_proj=skip_out_proj,
+                attn_gate=attn_gate, attn_gate_init=attn_gate_init)
         
         # Create TransformerEncoder with multiple layers
         self.transformer_encoder = TransformerEncoder(encoder_layer, depth)
@@ -315,6 +332,35 @@ class ClimaX(nn.Module):
         if self.causal_mask:
             causal_mask = torch.nn.Transformer.generate_square_subsequent_mask(seq_len).to(device)  # 0 for valid, -inf for invalid (future)
             self.invalid_mask += causal_mask
+
+        # Per-head hard causal mask for --relative_pos_encoding erpe_headkinds_init: "ema"/"cummean"
+        # heads are masked to the past only (true EMA / cumulative mean), "local"/"window" heads are
+        # left bidirectional (unless --causal_mask is ALSO set, which still applies to every head via
+        # self.invalid_mask above). This is a hard, non-learnable mask (added to attention logits, like
+        # self.invalid_mask), not an initialization -- so it cannot be eroded by training.
+        self.per_head_invalid_mask = None
+        head_kind_list = getattr(self, "head_kind_list", None)
+        if head_kind_list is not None:
+            causal_heads = torch.tensor([kind in ("ema", "cummean") for kind in head_kind_list], device=device)
+            if causal_heads.any():
+                causal_mask_2d = torch.nn.Transformer.generate_square_subsequent_mask(seq_len).to(device)  # [T, T]
+                self.per_head_invalid_mask = torch.where(
+                    causal_heads.view(-1, 1, 1), causal_mask_2d.unsqueeze(0), torch.zeros_like(causal_mask_2d).unsqueeze(0)
+                )  # [H, T, T]: causal_mask_2d for ema/cummean heads, all-zero (bidirectional) for local/window heads
+
+        # Per-head-KIND gate (see --head_gate): one learnable scalar per distinct kind in --head_kinds
+        # (e.g. local/ema/window/cummean), SHARED across all layers (head_kind_list is the same
+        # partition in every layer). Applied inside Attention_Rel_Scl.forward, multiplying that head's
+        # attn@V output before the heads are merged/projected -- see `head_gate_values` plumbing in
+        # forward_encoder/TransformerEncoder/TransformerBatchNormEncoderLayer/Attention_Rel_Scl.
+        self.kind_gate_param = None
+        if self.head_gate:
+            assert head_kind_list is not None, "--head_gate requires --relative_pos_encoding erpe_headkinds_init or erpe_headkinds_parametric"
+            unique_kinds = sorted(set(head_kind_list))
+            kind_to_idx = {kind: i for i, kind in enumerate(unique_kinds)}
+            self.head_kind_names = unique_kinds  # for logging/inspection
+            self.kind_gate_param = nn.Parameter(torch.full((len(unique_kinds),), float(self.head_gate_init)))
+            self.register_buffer("head_to_kind_idx", torch.tensor([kind_to_idx[k] for k in head_kind_list], dtype=torch.long, device=device))
 
 
     def setup_relative_posenc(self, relative_pos_encoding, seq_len, num_layers, num_heads):
@@ -344,7 +390,7 @@ class ClimaX(nn.Module):
         # only on the relative offset between two timesteps. This can be added to the
         # attention matrix before softmax or after softmax (see `where_to_add_relpos`)
         self.relpos_temp = 1
-        if "erpe" in relative_pos_encoding:
+        if "erpe" in relative_pos_encoding and relative_pos_encoding != "erpe_headkinds_parametric":
             # Bias table for each relative offset.
             # Relative offsets range from (T-1) to -(T-1), inclusive.
             # Thus, the table has shape [L, 2T-1, H] (since we have a bias for each layer and head).
@@ -408,7 +454,8 @@ class ClimaX(nn.Module):
                 self.alibi_heads = num_heads // 2
 
                 # NOTE Modified watch out
-                log_slopes = torch.linspace(np.log2(self.alibi_max_slope), np.log2(self.alibi_min_slope), steps=self.alibi_heads, device=self.device)  # torch.linspace(0, -np.log2(seq_len/4), steps=self.alibi_heads, device=self.device)  # 
+                log_slopes = torch.linspace(0, -np.log2(seq_len/4), steps=self.alibi_heads, device=self.device)
+                # log_slopes = torch.linspace(np.log2(self.alibi_max_slope), np.log2(self.alibi_min_slope), steps=self.alibi_heads, device=self.device)  # torch.linspace(0, -np.log2(seq_len/4), steps=self.alibi_heads, device=self.device)  # 
                 self.alibi_slopes = 2 ** log_slopes
                 self.alibi_intercepts = torch.zeros((self.alibi_heads), device=self.device)  # Always 0 for now
                 self.alibi_offsets = torch.zeros((self.alibi_heads), device=self.device)
@@ -418,6 +465,58 @@ class ClimaX(nn.Module):
                 bias_table_init = torch.cat([convit_biases, alibi_biases], dim=1)  # [2T-1, H]
 
                 # Duplicate for each layer
+                bias_table_init = bias_table_init.repeat(num_layers, 1, 1)  # [L, 2T-1, H]
+
+            elif relative_pos_encoding == "erpe_headkinds_init":
+                # Per-head "kinds" (see --head_kinds). "ema" and "cummean" only have their intended
+                # meaning (exponential moving average / cumulative mean of the PAST) when restricted to
+                # non-future positions; "local" and "window" are well-defined either way. Rather than
+                # requiring a global --causal_mask (which would also restrict "local"/"window" heads,
+                # unnecessarily), each head's causal-ness is baked in per-head as a HARD, non-learnable
+                # mask -- see `self.head_kind_list` / `self.per_head_invalid_mask` built below, after
+                # this table. A bias of -lambda*|d| restricted to the past is then a true EMA, 0
+                # restricted to the past is a true cumulative mean, a peaked bias at offset k copies
+                # x_{t-k} (so x_t - x_{t-1} can be formed by the out-projection), and a box is a moving
+                # average (centered, unless causally restricted, in which case it's trailing: t-K..t).
+                # The table is learnable, so these are only initialisations.
+                kinds = [(k.split(":")[0], int(k.split(":")[1])) for k in self.head_kinds.split(",") if k]
+                assert sum(n for _, n in kinds) == num_heads, "--head_kinds counts must sum to --num_heads"
+                dist = torch.arange(-(seq_len - 1), seq_len, device=self.device).float()  # i - j, [2T-1]
+                cols = []
+                self.head_kind_list = []  # length-H list of each head's kind, used below for per-head causal masking
+                for kind, n in kinds:
+                    for h in range(n):
+                        self.head_kind_list.append(kind)
+                        if kind == "local":    # peaked at offset h (h=0: current step, 1: previous step, ...)
+                            # Only well-defined as "past-only" under --causal_mask (which also hard-masks
+                            # this head to non-future positions below). Without it, offsets 0..n-1 would put
+                            # every "local" head's bias peak at the current step or in the past, never the
+                            # future -- an unintended asymmetry, since this head kind has no causal masking
+                            # of its own (see per-head mask comment above). Center the offsets around 0 instead,
+                            # matching how --convit_slope's own offsets split negative/positive when non-causal
+                            # (see erpe_convalibi_init_clamped/_dilated above).
+                            offset_h = h if self.causal_mask else (h - (n - 1) // 2)
+                            cols.append(-1.0 * self.convit_slope * torch.abs(dist - offset_h))
+                        elif kind == "lag":    # ROCKET-style dilations: peaked at offsets 0,1,2,4,8,.. (geometric)
+                            # Like "local" (same --convit_slope sharpness, no per-head causal mask of its
+                            # own), but the n heads' peaks cover lags up to 2^(n-2) instead of 0..n-1.
+                            # Under --causal_mask the lags are into the past; otherwise alternate sides
+                            # (0, +1, -1, +2, -2, +4, ...) so the set is symmetric.
+                            if self.causal_mask:
+                                offset_h = 0 if h == 0 else 2 ** (h - 1)
+                            else:
+                                offset_h = 0 if h == 0 else (1 if h % 2 else -1) * 2 ** ((h - 1) // 2)
+                            cols.append(-1.0 * self.convit_slope * torch.abs(dist - offset_h))
+                        elif kind == "ema":    # decay rates spread geometrically from 1 to ~4/T
+                            lam = 2 ** (-np.log2(seq_len / 4) * (h / max(n - 1, 1)))
+                            cols.append(-1.0 * lam * torch.abs(dist))
+                        elif kind == "window":  # ~box of half-width 3*2^h (soft edge)
+                            cols.append(-4.0 * F.relu(torch.abs(dist) - 3 * 2 ** h))
+                        elif kind == "cummean":  # flat: uniform over the allowed (past) steps
+                            cols.append(torch.zeros_like(dist))
+                        else:
+                            raise ValueError("unknown head kind " + kind)
+                bias_table_init = torch.stack(cols, dim=1)  # [2T-1, H]
                 bias_table_init = bias_table_init.repeat(num_layers, 1, 1)  # [L, 2T-1, H]
 
             elif relative_pos_encoding == "erpe_convalibi_init_clamped":
@@ -486,6 +585,60 @@ class ClimaX(nn.Module):
             coords_t = torch.arange(seq_len, device=self.device)
             relative_coords = coords_t[:, None] - coords_t[None, :]  # [T, T]. Each entry (i, j) contains (i - j)
             relative_coords += seq_len - 1  # shift to start from 0. Each entry (i, j) contains (i - j) + T - 1
+            self.register_buffer("relative_coords", relative_coords)
+
+        elif relative_pos_encoding == "erpe_headkinds_parametric":
+            # Same head-kind closed-form formulas as erpe_headkinds_init (local/ema/window/cummean),
+            # but instead of baking them into a static table that becomes a fully free [L,2T-1,H]
+            # nn.Parameter, we keep ONLY the formula's shape parameter (slope/decay-rate/half-width)
+            # as a learnable scalar PER HEAD PER LAYER, and recompute the bias table fresh from the
+            # formula on EVERY forward pass (see forward_encoder) -- mirrors how "convit"/"convit_half"
+            # above already do this for their own (different) formula. Benefits vs. the free-table
+            # version: (1) ~1 learnable param per head instead of O(T) -- much less capacity to
+            # overfit on small datasets; (2) every training example updates the SAME shared parameter
+            # that determines the bias at ALL offsets for that head, instead of only the few offsets
+            # a given batch happens to exercise; (3) the bias is STRUCTURALLY smooth (cannot develop
+            # arbitrary jumps no matter how hard the task loss pushes), rather than smooth-by-penalty
+            # with a lambda to tune. "cummean" has no shape parameter: a TRUE cumulative mean needs a
+            # flat (zero) bias over the allowed past -- there's nothing to learn (and a constant
+            # per-head level would have no effect after softmax anyway).
+            kinds = [(k.split(":")[0], int(k.split(":")[1])) for k in self.head_kinds.split(",") if k]
+            assert sum(n for _, n in kinds) == num_heads, "--head_kinds counts must sum to --num_heads"
+            self.head_kind_list = []  # length-H list of each head's kind (reused by --head_gate / per-head causal masking)
+            fixed_offset, init_shape = [], []  # per-head: structural constant (fixed), shape-param init (learnable)
+            for kind, n in kinds:
+                for h in range(n):
+                    self.head_kind_list.append(kind)
+                    if kind == "local":       # bias = -slope * |dist - offset|, peaked at `offset`
+                        # Same non-causal asymmetry fix as erpe_headkinds_init above: offsets 0..n-1 are
+                        # past/present-only, which is only intentional under --causal_mask.
+                        fixed_offset.append(float(h) if self.causal_mask else float(h - (n - 1) // 2))
+                        init_shape.append(self.convit_slope)
+                    elif kind == "ema":       # bias = -lam * |dist|, lam = shape param (decay rate)
+                        lam = 2 ** (-np.log2(seq_len / 4) * (h / max(n - 1, 1)))
+                        fixed_offset.append(0.0)
+                        init_shape.append(lam)
+                    elif kind == "window":    # bias = -4 * relu(|dist| - half_width), half_width = shape param
+                        fixed_offset.append(0.0)
+                        init_shape.append(float(3 * 2 ** h))
+                    elif kind == "cummean":   # bias = 0 (flat), no shape param used
+                        fixed_offset.append(0.0)
+                        init_shape.append(0.0)
+                    else:
+                        raise ValueError("unknown head kind " + kind)
+            self.register_buffer("headkind_is_local", torch.tensor([k == "local" for k in self.head_kind_list], device=self.device))
+            self.register_buffer("headkind_is_ema", torch.tensor([k == "ema" for k in self.head_kind_list], device=self.device))
+            self.register_buffer("headkind_is_window", torch.tensor([k == "window" for k in self.head_kind_list], device=self.device))
+            self.register_buffer("headkind_offset", torch.tensor(fixed_offset, device=self.device, dtype=torch.float32))  # [H], fixed
+            self.register_buffer("headkind_dist", torch.arange(-(seq_len - 1), seq_len, device=self.device).float())  # [2T-1]
+            self.headkind_shape_param = nn.Parameter(
+                torch.tensor(init_shape, device=self.device, dtype=torch.float32).unsqueeze(0).repeat(num_layers, 1), requires_grad=True
+            )  # [L, H], learnable
+            self.relpos_temp = nn.Parameter(torch.ones((num_layers, 1, num_heads)))
+
+            coords_t = torch.arange(seq_len, device=self.device)
+            relative_coords = coords_t[:, None] - coords_t[None, :]
+            relative_coords += seq_len - 1
             self.register_buffer("relative_coords", relative_coords)
 
         elif relative_pos_encoding == "convit":
@@ -586,6 +739,22 @@ class ClimaX(nn.Module):
             self.pool_temp = nn.Parameter(torch.ones(num_heads))
             self.fc = nn.Sequential(
                 nn.Linear(pool_input_dim*num_heads, embed_dim),
+                nn.ReLU(),
+                nn.Linear(embed_dim, num_classes)
+            )
+        elif self.pool == "seqpool_grouped":
+            # Like seqpool_multihead, but head h pools only the h-th group of pool_dim/H channels, so the
+            # concatenated pooled vector is [pool_dim] instead of [H*pool_dim]: the fc input (the bulk of
+            # the parameters in seqpool_multihead) is H times smaller.
+            assert pool_input_dim % num_heads == 0, "seqpool_grouped needs pool dim divisible by num_heads"
+            self.attention_pool = nn.Sequential(
+                nn.Linear(pool_input_dim, embed_dim),
+                nn.ReLU(),
+                nn.Linear(embed_dim, num_heads)
+            )
+            self.pool_temp = nn.Parameter(torch.ones(num_heads))
+            self.fc = nn.Sequential(
+                nn.Linear(pool_input_dim, embed_dim),
                 nn.ReLU(),
                 nn.Linear(embed_dim, num_classes)
             )
@@ -727,7 +896,7 @@ class ClimaX(nn.Module):
 
         # Construct mask for relative positional encoding.
         offset_mask = None
-        if "erpe" in self.relative_pos_encoding:
+        if "erpe" in self.relative_pos_encoding and self.relative_pos_encoding != "erpe_headkinds_parametric":
             # self.relative_bias_table: [L (layers), 2T-1, H (heads)]
             # self.relative_coords: [T, T] - ID of offset between timesteps
             # To construct relative embedding matrix, flatten the "offset matrix" (relative_coords),
@@ -740,6 +909,30 @@ class ClimaX(nn.Module):
             biases = torch.clamp(biases, min=-1000, max=1000)  # Prevent values from getting too extreme
             flattened_indices = self.relative_coords.flatten()  # [T*T]
             offset_mask = biases.index_select(dim=1, index=flattened_indices) # [L, T*T, H]
+            offset_mask = rearrange(offset_mask, 'l (t0 t1) h -> l h t0 t1', t0=self.seq_len)  # [L, H, T, T]
+            offset_mask = offset_mask.repeat((1, x.shape[0], 1, 1))  # [L, B*H, T, T]
+
+        elif self.relative_pos_encoding == "erpe_headkinds_parametric":
+            # Recompute the bias table fresh from the current (few) learnable shape parameters --
+            # see setup_relative_posenc for the formulas/rationale. Mirrors convit's forward-time
+            # recomputation just below.
+            dist = self.headkind_dist.view(1, -1, 1)              # [1, 2T-1, 1]
+            offset = self.headkind_offset.view(1, 1, -1)           # [1, 1, H]
+            shape = self.headkind_shape_param.unsqueeze(1)          # [L, 1, H]
+            local_vals = -shape * (dist - offset).abs()            # peaked at `offset`
+            ema_vals = -shape * dist.abs()                         # exponential-style decay, rate = shape
+            window_vals = -4.0 * F.relu(dist.abs() - shape)        # box of learnable half-width = shape
+            bias_table = torch.zeros_like(local_vals)              # cummean heads stay flat (0)
+            bias_table = torch.where(self.headkind_is_local.view(1, 1, -1), local_vals, bias_table)
+            bias_table = torch.where(self.headkind_is_ema.view(1, 1, -1), ema_vals, bias_table)
+            bias_table = torch.where(self.headkind_is_window.view(1, 1, -1), window_vals, bias_table)
+            self.relative_bias_table = bias_table  # [L, 2T-1, H]
+
+            num_heads = self.relative_bias_table.shape[2]
+            biases = self.relative_bias_table / self.relpos_temp
+            biases = torch.clamp(biases, min=-1000, max=1000)
+            flattened_indices = self.relative_coords.flatten()  # [T*T]
+            offset_mask = biases.index_select(dim=1, index=flattened_indices)  # [L, T*T, H]
             offset_mask = rearrange(offset_mask, 'l (t0 t1) h -> l h t0 t1', t0=self.seq_len)  # [L, H, T, T]
             offset_mask = offset_mask.repeat((1, x.shape[0], 1, 1))  # [L, B*H, T, T]
 
@@ -788,6 +981,14 @@ class ClimaX(nn.Module):
                 offset_mask = torch.zeros((self.num_layers, x.shape[0]*self.num_heads, self.seq_len, self.seq_len), device=self.device)
             offset_mask += self.invalid_mask  # offset_mask is [L, B*H, T, T]. invalid_mask is shape [T, T], which adds -inf if the position is invalid, zero otherwise.
 
+        if self.per_head_invalid_mask is not None:
+            if offset_mask is None:
+                offset_mask = torch.zeros((self.num_layers, x.shape[0]*self.num_heads, self.seq_len, self.seq_len), device=self.device)
+            # self.per_head_invalid_mask is [H, T, T]; repeat along the batch dim to match the [B*H, ...]
+            # layout built above (B copies of the H-block, in that order -- see the `.repeat((1, x.shape[0], 1, 1))`
+            # calls above), then it broadcasts against offset_mask's leading L dim.
+            offset_mask += self.per_head_invalid_mask.repeat((x.shape[0], 1, 1))
+
         #     # If there is no relative position offset mask, create one from the
         #     # invalid mask with shape [L, B*H, T, T]. At each layer, the mask is True
         #     # at positions that are NOT ALLOWED to attend (too far).
@@ -798,8 +999,14 @@ class ClimaX(nn.Module):
         #     # relative dimension is of shape [L, B*H, T, T]
         #     offset_mask[:, :, self.invalid_mask] = float("-inf")
 
+        # Per-head-kind gate (see --head_gate): gather each head's shared kind-gate value into [H],
+        # differentiable so gradients flow back into self.kind_gate_param.
+        head_gate_values = None
+        if self.head_gate and self.kind_gate_param is not None:
+            head_gate_values = self.kind_gate_param[self.head_to_kind_idx]  # [H]
+
         # Pass through encoder
-        x, attn_weights, embeddings_layers = self.transformer_encoder(x, masks=offset_mask, plot_dir=plot_dir)  # x: [B, T, D]. attn_weights: [L, B, H, T, T], embeddings_layers: [L, B, T, D]
+        x, attn_weights, embeddings_layers = self.transformer_encoder(x, masks=offset_mask, plot_dir=plot_dir, head_gate_values=head_gate_values)  # x: [B, T, D]. attn_weights: [L, B, H, T, T], embeddings_layers: [L, B, T, D]
         return x, attn_weights, embeddings_layers
 
 
@@ -980,7 +1187,7 @@ class ClimaX(nn.Module):
                 plt.close()
 
             # Visualize SeqPool attention weights
-            if self.pool in ["seqpool", "seqpool_multihead", "seqpool_multihead_fc1", "seqpool_multihead_smoothed"]:
+            if self.pool in ["seqpool", "seqpool_multihead", "seqpool_multihead_fc1", "seqpool_multihead_smoothed", "seqpool_grouped"]:
                 visualization_utils.visualize_pooling_attn(pooling_attn, plot_dir)
 
         if return_embeddings:
@@ -1052,6 +1259,13 @@ class ClimaX(nn.Module):
                 pooling_attn = rearrange(pooling_attn, 'b t h -> b h t')  # [B, H, T]
                 aggregated_x = torch.matmul(pooling_attn, preds)  # [B, H, T] x [B, T, D] -> [B, H, D]
                 aggregated_x = rearrange(aggregated_x, 'b h d -> b (h d)')  # Combine head embeddings: [B, H*D]
+                preds = self.fc(aggregated_x)  # [B, num_classes]
+            elif self.pool == "seqpool_grouped":
+                # Head h pools only channel group h: [B, H, T] x [B, H, T, D/H] -> [B, H, D/H] -> [B, D]
+                pooling_attn = rearrange(pooling_attn, 'b t h -> b h t')  # [B, H, T]
+                grouped_values = rearrange(preds, 'b t (h g) -> b h t g', h=self.num_heads)
+                aggregated_x = torch.einsum('bht,bhtg->bhg', pooling_attn, grouped_values)
+                aggregated_x = rearrange(aggregated_x, 'b h g -> b (h g)')
                 preds = self.fc(aggregated_x)  # [B, num_classes]
             elif self.pool == "seqpool_multihead_smoothed":
                 # Same as seqpool_multihead above, but do a temporal smoothing
@@ -1199,6 +1413,30 @@ class ClimaX(nn.Module):
         return pool_smoothness_loss
 
 
+    def get_attn_gate_values(self):
+        """
+        Returns the learned attention gate (gamma) values, one per transformer layer, as a list of floats.
+        Only meaningful if the model was constructed with --attn_gate; returns None otherwise.
+
+        Each gamma is the learnable scalar in h = h + gamma * SelfAttn(h) (LayerScale/ReZero-style gated
+        residual). Since gamma is initialized near 0, its learned value is a diagnostic for how much
+        cross-timestep attention (as opposed to purely per-timestep processing) the layer/dataset rewards.
+        """
+        if not self.attn_gate:
+            return None
+        return [layer.gamma_attn.item() for layer in self.transformer_encoder.layers]
+
+
+    def get_head_gate_values(self):
+        """
+        Returns the learned per-head-kind gate values as a dict {kind: value}. Only meaningful if the
+        model was constructed with --head_gate; returns None otherwise. See --head_gate in options.py.
+        """
+        if not self.head_gate or self.kind_gate_param is None:
+            return None
+        return {kind: self.kind_gate_param[i].item() for i, kind in enumerate(self.head_kind_names)}
+
+
     def erpe_linear_loss(self):
         """
         Loss that encourages (pre-softmax) ERPE relative positional encodings to be near-linear.
@@ -1250,12 +1488,7 @@ class ClimaX(nn.Module):
         Computes gradient of the model output w.r.t. inputs. Penalizes the L2 norm per example.
         """
         was_training = self.training
-        self.eval()
-        X_min = input.min(dim=0, keepdim=True).values
-        X_max = input.max(dim=0, keepdim=True).values
-        random_vals = torch.rand_like(input, device=input.device) * (X_max - X_min) + X_min
-
-        # TODO: Where should Jacobian be calculated? At input points, noised inputs, or random?
+        self.eval()  # use running BatchNorm stats / disable dropout, so the per-example "sum trick" below is a clean per-example gradient (not contaminated by cross-example batch statistics)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning) 
             jacobian = torch.func.jacrev(self.predict_summed, argnums=1)(self.forward, input)  # [B, T, V]
@@ -1263,6 +1496,67 @@ class ClimaX(nn.Module):
         jacobian_loss = torch.linalg.norm(jacobian, dim=1).mean()
         self.train(was_training)
         return jacobian_loss
+
+    def curvature_loss(self, X1, X2, lambd):
+        """
+        X1, X2: [B, T, V] endpoints (e.g. a C-Mixup pair). lambd: scalar interpolation coefficient used
+        to form the mixed input lambd*X1 + (1-lambd)*X2 (same convention as utils.generate_mixup_data).
+
+        Penalizes how much the model's prediction on the mixed INPUT deviates from the linearly
+        interpolated OUTPUT -- i.e. a cheap finite-difference estimate of local curvature/nonlinearity
+        along the segment between X1 and X2 (no second-derivative/Hessian machinery needed). Computed in
+        eval() mode (frozen BatchNorm stats, no dropout) for a clean, deterministic measurement --
+        unlike jacobian_loss, no gradient-of-gradient is taken here. The two endpoint predictions are
+        computed under no_grad() and used as a fixed target (standard for this kind of consistency
+        regularizer, and keeps memory to ~1 extra forward pass with a retained graph instead of 3 --
+        important for long sequences, where attention memory is O(T^2)).
+        """
+        was_training = self.training
+        self.eval()
+        X_mix = lambd * X1 + (1 - lambd) * X2
+        with torch.no_grad():
+            pred1 = self.forward(X1)[0]
+            pred2 = self.forward(X2)[0]
+        pred_mix = self.forward(X_mix)[0]
+        linear_pred = lambd * pred1 + (1 - lambd) * pred2
+        curvature_loss = F.mse_loss(pred_mix, linear_pred)
+        self.train(was_training)
+        return curvature_loss
+
+    def temporal_grad_smooth_loss(self, input):
+        """
+        input: [B, T, V]
+
+        Direct temporal-smoothness penalty on the input-gradient (saliency) field: dy/dx_t should vary
+        smoothly across nearby timesteps t for slowly-varying processes, rather than the model relying
+        on one noisy timestep while ignoring its neighbors (which carry near-identical information).
+        This is a different prior from jacobian_loss (penalizes the MAGNITUDE of dy/dx at a point, no
+        relation between timesteps) and curvature_loss (relates predictions at DIFFERENT EXAMPLES via
+        interpolation, not across time within one example).
+
+        Uses the same "sum trick" as jacobian_loss (valid in eval() mode, no cross-example BatchNorm
+        contamination) to get the full per-example Jacobian [B, T, V] in a single reverse-mode pass --
+        no extra forward passes needed (unlike jacobian_loss/curvature_loss, which evaluate at a
+        separate C-Mixup-interpolated point; this is computed directly on the actual training batch).
+
+        Each feature's gradient is normalized by its own (detached) std across the batch before
+        differencing, so a feature with naturally larger-magnitude gradients doesn't dominate the
+        penalty. Uses the L1 (not squared L2) difference between adjacent timesteps, averaged over
+        features: L1/TV-style penalties tolerate a few genuine sharp transitions (e.g. an appliance
+        turning on) while still pulling the rest of the sensitivity field flat, unlike L2 which
+        penalizes any single jump quadratically and would over-smooth real events.
+        """
+        was_training = self.training
+        self.eval()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            jacobian = torch.func.jacrev(self.predict_summed, argnums=1)(self.forward, input)  # [B, T, V]
+        feat_std = jacobian.detach().reshape(-1, jacobian.shape[-1]).std(dim=0).clamp_min(1e-8)  # [V]
+        jacobian = jacobian / feat_std
+        diffs = (jacobian[:, 1:, :] - jacobian[:, :-1, :]).abs().mean(dim=-1)  # [B, T-1]
+        temporal_grad_smooth_loss = diffs.mean()
+        self.train(was_training)
+        return temporal_grad_smooth_loss
 
 
 def _get_clones(module, N):
@@ -1296,7 +1590,7 @@ class TransformerEncoder(nn.modules.Module):
         self.enable_nested_tensor = enable_nested_tensor
         self.mask_check = mask_check
 
-    def forward(self, src: Tensor, masks: Optional[Tensor] = None, src_key_padding_mask: Optional[Tensor] = None, plot_dir: str = None) -> Tensor:
+    def forward(self, src: Tensor, masks: Optional[Tensor] = None, src_key_padding_mask: Optional[Tensor] = None, plot_dir: str = None, head_gate_values: Optional[Tensor] = None) -> Tensor:
         r"""Pass the input through the encoder layers in turn.
 
         Args:
@@ -1304,6 +1598,7 @@ class TransformerEncoder(nn.modules.Module):
             masks: for each layer, the mask for the src sequence (optional). Shape: [L, B*H, T, T]
             src_key_padding_mask: the mask for the src keys per batch (optional).
             plot_dir: if provided, plot attention matrices and distances between timestep feature vectors
+            head_gate_values: per-head gate (see --head_gate), shape [H], shared across all layers (optional)
 
         Shape:
             see the docs in Transformer class.
@@ -1394,7 +1689,7 @@ class TransformerEncoder(nn.modules.Module):
         for layer_idx, mod in enumerate(self.layers):
             mask = masks[layer_idx] if masks is not None else None
             assert output0 is not None or layer_idx == 0, "output0 should be set in the first layer"
-            output, attn_weights = mod(output, src_mask=mask, src_key_padding_mask=src_key_padding_mask_for_layers, plot_dir=plot_dir, output0=output0)  # output: [B, T, D], attn_weights: [B, H, T, T]
+            output, attn_weights = mod(output, src_mask=mask, src_key_padding_mask=src_key_padding_mask_for_layers, plot_dir=plot_dir, output0=output0, head_gate_values=head_gate_values)  # output: [B, T, D], attn_weights: [B, H, T, T]
             attn_weights_layers.append(attn_weights)
             embeddings_layers.append(output)
             if layer_idx == 0:
@@ -1427,7 +1722,8 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
                  where_to_add_relpos='before', conv_projection=False, attention_type='dot', learnable_scale=False, old_scale=False,
                  krause_sigma_init=1.0, krause_top_k=-1,
                  lambda_neutreno=0.0, attn_scale=False, feat_scale=False, centered_attn=False, pre_norm=False,
-                 qkv_identity_init=False, tied_qk=False, key_bias=False, residual_weight=False, skip_out_proj=False):
+                 qkv_identity_init=False, tied_qk=False, key_bias=False, residual_weight=False, skip_out_proj=False,
+                 attn_gate=False, attn_gate_init=1e-4):
         super(TransformerBatchNormEncoderLayer, self).__init__()
         # if where_to_add_relpos == "before":
         #     # PyTorch's implementation of MultiheadAttention only allows mask to be applied before softmax.
@@ -1468,6 +1764,12 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
         self.residual_weight_sa = torch.nn.Parameter(torch.tensor(1.0)) if residual_weight else 1
         self.residual_weight_ff = torch.nn.Parameter(torch.tensor(1.0)) if residual_weight else 1
 
+        # Attention output gate (LayerScale/ReZero-style): gamma_attn scales the self-attention branch
+        # (not the feedforward branch), so that at init (gamma near 0) the layer degenerates to a
+        # per-timestep MLP, and cross-timestep attention is only used where the gradient signal justifies it.
+        self.attn_gate = attn_gate
+        self.gamma_attn = torch.nn.Parameter(torch.tensor(float(attn_gate_init))) if attn_gate else 1
+
 
     def norm_wrapper(self, norm_layer):
         """
@@ -1481,14 +1783,15 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
         )
 
 
-    def _sa_block(self, x, attn_mask=None, key_padding_mask=None, plot_dir=None, output0=None):
+    def _sa_block(self, x, attn_mask=None, key_padding_mask=None, plot_dir=None, output0=None, head_gate_values=None):
         """
         Self-attention + dropout block. Source: https://github.com/pytorch/pytorch/blob/v2.10.0/torch/nn/modules/transformer.py#L961
         """
         if type(self.self_attn) == Attention_Rel_Scl:
             x, attn_output_weights = self.self_attn(x, x, x, attn_mask=attn_mask,
                                                     key_padding_mask=key_padding_mask,
-                                                    average_attn_weights=False, plot_dir=plot_dir)  # x: [B, T, D], attn_output_weights: [B, H, T, T]
+                                                    average_attn_weights=False, plot_dir=plot_dir,
+                                                    head_gate_values=head_gate_values)  # x: [B, T, D], attn_output_weights: [B, H, T, T]
         else:
             x, attn_output_weights = self.self_attn(x, x, x, attn_mask=attn_mask,
                                                     key_padding_mask=key_padding_mask,
@@ -1510,7 +1813,8 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
 
 
     def forward(self, src: Tensor, src_mask: Optional[Tensor] = None,
-                src_key_padding_mask: Optional[Tensor] = None, plot_dir = None, output0 = None) -> Tensor:
+                src_key_padding_mask: Optional[Tensor] = None, plot_dir = None, output0 = None,
+                head_gate_values: Optional[Tensor] = None) -> Tensor:
         r"""Pass the input through the encoder layer.
 
         Args:
@@ -1518,6 +1822,7 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
             src_mask: the mask for the src sequence (optional). Shape: [B*H, T, T]
             src_key_padding_mask: the mask for the src keys per batch (optional).
             output0: if passed, adjust outputs by adding (output - output0)
+            head_gate_values: per-head gate (see --head_gate), shape [H] (optional)
 
         Output:
             src: [B, T, D]
@@ -1529,37 +1834,37 @@ class TransformerBatchNormEncoderLayer(nn.modules.Module):
         x = src
         if self.pre_norm:
             sa_output, attn_output_weights = self._sa_block(
-                self.norm1_wrapped(x), src_mask, src_key_padding_mask, plot_dir=plot_dir, output0=output0)
-            x = self.residual_weight_sa * x + sa_output
+                self.norm1_wrapped(x), src_mask, src_key_padding_mask, plot_dir=plot_dir, output0=output0, head_gate_values=head_gate_values)
+            x = self.residual_weight_sa * x + self.gamma_attn * sa_output
             x = self.residual_weight_ff * x + self._ff_block(self.norm2_wrapped(x))
         else:
             sa_output, attn_output_weights = self._sa_block(
-                x, src_mask, src_key_padding_mask, plot_dir=plot_dir, output0=output0)
-            x = self.norm1_wrapped(self.residual_weight_sa * x + sa_output)
+                x, src_mask, src_key_padding_mask, plot_dir=plot_dir, output0=output0, head_gate_values=head_gate_values)
+            x = self.norm1_wrapped(self.residual_weight_sa * x + self.gamma_attn * sa_output)
             x = self.norm2_wrapped(self.residual_weight_ff * x + self._ff_block(x))
         return x, attn_output_weights
 
 
-        # if type(self.self_attn) == Attention_Rel_Scl:
-        #     # Attention_Rel_Scl allows plot_dir
-        #     src2, attn_output_weights = self.self_attn(src, src, src, attn_mask=src_mask,
-        #                         key_padding_mask=src_key_padding_mask, average_attn_weights=False, plot_dir=plot_dir)  # src2: [B, T, D], attn_output_weights: [B, H, T, T]
-        # else:
-        #     src2, attn_output_weights = self.self_attn(src, src, src, attn_mask=src_mask,
-        #                         key_padding_mask=src_key_padding_mask, average_attn_weights=False)  # src2: [B, T, D], attn_output_weights: [B, H, T, T]
-        # if output0 is not None and self.lambda_neutreno > 0:
-        #     src2 = src2 + self.lambda_neutreno * (output0 - src2)
+        if type(self.self_attn) == Attention_Rel_Scl:
+            # Attention_Rel_Scl allows plot_dir
+            src2, attn_output_weights = self.self_attn(src, src, src, attn_mask=src_mask,
+                                key_padding_mask=src_key_padding_mask, average_attn_weights=False, plot_dir=plot_dir)  # src2: [B, T, D], attn_output_weights: [B, H, T, T]
+        else:
+            src2, attn_output_weights = self.self_attn(src, src, src, attn_mask=src_mask,
+                                key_padding_mask=src_key_padding_mask, average_attn_weights=False)  # src2: [B, T, D], attn_output_weights: [B, H, T, T]
+        if output0 is not None and self.lambda_neutreno > 0:
+            src2 = src2 + self.lambda_neutreno * (output0 - src2)
 
-        # src = src + self.dropout1(src2)  # [B, T, D]
-        # src = rearrange(src, 'b t d -> b d t')  # Convert to [B, D, T] only for normalization (which expects channel dim first)
-        # src = self.norm1(src)
-        # src = rearrange(src, 'b d t -> b t d')  # Restore [B, T, D]
-        # src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
-        # src = src + self.dropout2(src2)  # [B, T, D]
-        # src = rearrange(src, 'b t d -> b d t')
-        # src = self.norm2(src)
-        # src = rearrange(src, 'b d t -> b t d')  # Restore [B, T, D]
-        # return src, attn_output_weights
+        src = src + self.dropout1(src2)  # [B, T, D]
+        src = rearrange(src, 'b t d -> b d t')  # Convert to [B, D, T] only for normalization (which expects channel dim first)
+        src = self.norm1(src)
+        src = rearrange(src, 'b d t -> b t d')  # Restore [B, T, D]
+        src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
+        src = src + self.dropout2(src2)  # [B, T, D]
+        src = rearrange(src, 'b t d -> b d t')
+        src = self.norm2(src)
+        src = rearrange(src, 'b d t -> b t d')  # Restore [B, T, D]
+        return src, attn_output_weights
 
 
 
@@ -1686,11 +1991,13 @@ class Attention_Rel_Scl(nn.Module):
         return x_d, x_h
 
 
-    def forward(self, query, key, value, attn_mask, plot_dir=None, **kwargs):
+    def forward(self, query, key, value, attn_mask, plot_dir=None, head_gate_values=None, **kwargs):
         """
         Input (query/key/value) should be [B, T, D]. They can be identical
         as the linear projections happen inside the method.
         Mask should be [B*H, T, T]
+        head_gate_values: per-head gate (see --head_gate), shape [H] (optional). Multiplies each head's
+            attn@V output before heads are merged and passed through the output projection.
 
         Output is [B, T, D], and attn matrix [B, H, T, T], and values [B, T, D] (only used for NeuTRENO)
         """
@@ -1737,8 +2044,8 @@ class Attention_Rel_Scl(nn.Module):
                 content_attn = -dist_sq / (2 * sigma_sq + 1e-8)  # [B, H, T, T]
             else:
                 # Standard dot-product attention
-                content_attn = torch.einsum('bhlk,bhkt->bhlt', [q, k]) * self.scale  # [B, H, T, T]
-
+                # content_attn = torch.einsum('bhlk,bhkt->bhlt', [q, k]) * self.scale  # [B, H, T, T]
+                content_attn = torch.matmul(q, k) * self.scale  # attn shape [B, H, T, T]
             # Visualize distances
             if plot_dir is not None and "debuggg" in plot_dir:
                 dist_before_projection = torch.cdist(key, query) ** 2 / math.sqrt(D) # [B, T, T]
@@ -1898,6 +2205,8 @@ class Attention_Rel_Scl(nn.Module):
 
         # Aggregate values using attention
         out = torch.matmul(attn, v)  # [B, H, T, T] * [B, H, T, d_head] -> [B, H, T, d_head]
+        if head_gate_values is not None:
+            out = out * head_gate_values.view(1, -1, 1, 1)  # Per-head-kind gate, applied before heads are merged
         out = rearrange(out, 'b h t d_h -> b t (h d_h)')  # Reunify the heads, output is [B, T, D]
 
         # Output projection

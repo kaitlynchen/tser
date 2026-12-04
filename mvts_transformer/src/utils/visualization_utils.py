@@ -178,6 +178,7 @@ def plot_time_series(x, filename):
     """
     num_timesteps, num_vars = x.shape
     fig, axeslist = plt.subplots(num_vars, 1, figsize=(10, 1.5*num_vars))
+    axeslist = np.atleast_1d(axeslist)  # plt.subplots returns a bare Axes (not a list) when num_vars==1
     for var_idx in range(num_vars):
         axeslist[var_idx].plot(np.arange(num_timesteps), x[:, var_idx])
         axeslist[var_idx].set_xlabel('Timestep')
